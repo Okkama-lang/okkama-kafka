@@ -1,0 +1,433 @@
+module kafka/live;
+
+// End-to-end checks of the package against a real broker (scripts/kafka-up.sh
+// or CI), through the released toolchain and the native library:
+//
+//     okkama run -t --ext path/to/libokkama_kafka.dylib tests/live.ok
+//
+// Settings: KAFKA_TEST_BOOTSTRAP (localhost:39092), KAFKA_TEST_SECURE
+// (localhost:39093, SASL_SSL), KAFKA_TEST_PASSWORD and KAFKA_TEST_CERTS (the
+// directory of scripts/test-certs.sh), with the local test defaults. Every
+// test uses its own topics and groups.
+
+import "../src/kafka" take KafkaCluster, KafkaRecord, KafkaConsumer, KafkaMessage, KafkaTls,
+    KafkaSasl, KafkaMechanism, KafkaError, KafkaUndelivered, KafkaOutcome, KafkaOperation,
+    KafkaPosition, KafkaProducerOptions, KafkaConsumerOptions, KafkaAcks;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+import "encoding/utf" take Utf8Encoded;
+
+// The test broker and a name unique to this run.
+hidden object Broker {
+    has bootstrap, secure, password, certs, run is string;
+
+    Broker() {
+        let env = Environment();
+        bootstrap = env.maybe("KAFKA_TEST_BOOTSTRAP").text() else "localhost:39092";
+        secure = env.maybe("KAFKA_TEST_SECURE").text() else "localhost:39093";
+        password = env.maybe("KAFKA_TEST_PASSWORD").text() else "okkama-test-only";
+        certs = env.maybe("KAFKA_TEST_CERTS").text() else ".test/certs";
+        run = SystemClock().instant().unix_duration().nanoseconds().string();
+    }
+
+    plain() is KafkaCluster {
+        KafkaCluster(bootstrap);
+    }
+
+    sasl(
+        mechanism is KafkaMechanism,
+        user is string,
+        password is string,
+        authority is string
+    ) is KafkaCluster {
+        KafkaCluster(
+            secure,
+            KafkaTls(certs + "/" + authority),
+            KafkaSasl(mechanism: mechanism, user: user, password: SecretBytes(password))
+        );
+    }
+
+    secret() is string {
+        password;
+    }
+
+    secured() is KafkaCluster {
+        self.sasl(KafkaMechanism.scram_sha_512, "okkama", password, "ca.pem");
+    }
+
+    name(prefix is string) is string {
+        prefix + "." + run;
+    }
+
+    // A member that leaves a silent group after 10 s.
+    async member(cluster is KafkaCluster, group is string, topic is string) is KafkaConsumer {
+        await cluster.consumer(
+            KafkaConsumerOptions(group: group, session_timeout: Duration(seconds: 10.rat())),
+            [topic]
+        );
+    }
+}
+
+// Reads count records within limit seconds.
+hidden object Reader {
+    has consumer is KafkaConsumer;
+
+    Reader(:consumer);
+
+    async read(count is int, seconds is int) is @KafkaMessage {
+        let empty is @KafkaMessage = [];
+        let limited is Within<@KafkaMessage> = Within(
+            origin: self.collected(count, empty),
+            limit: Duration(seconds: seconds.rat()),
+            clock: SystemClock()
+        );
+        await limited.outcome();
+    }
+
+    hidden async collected(count is int, read is @KafkaMessage) is @KafkaMessage {
+        if read.size() >= count {
+            return read;
+        }
+        let message = await consumer.next() else panic "the consumer was closed";
+        await self.collected(count, read + [message]);
+    }
+}
+
+// Counts 20 ms ticks until stopped: proof that the scheduler keeps running.
+hidden object Ticker {
+    has count is Atomic<int>;
+    has stop is Atomic<bool>;
+
+    Ticker(:count, :stop);
+
+    async run() is int {
+        let clock = SystemClock();
+        loop {
+            last if stop.value();
+            await clock.wait(Duration(seconds: rat(1, 50)));
+            count.replace(count.value() + 1);
+        }
+        count.value();
+    }
+}
+
+async test "records round-trip with keys, headers and per-key order" {
+    let broker = Broker();
+    let topic = broker.name("okkama.t.round");
+    let producer = await broker.plain().producer();
+    let records = (0..12).map() -> n {
+        KafkaRecord(topic: topic, payload: "event-" + n.string())
+            .keyed("user-" + (n % 3).string())
+            .headed(
+                "n",
+                n.string()
+            )
+            .flagged("marker");
+    };
+    let outcomes = await producer.send_all(records);
+    test.is(outcomes.size(), 12);
+    let partitions = outcomes.map() -> outcome {
+        match outcome {
+            case KafkaOutcome.delivered(delivery): delivery.partition();
+            case KafkaOutcome.undelivered(_): -1;
+        }
+    };
+    test.ok(!partitions.contains(-1));
+    test.ok((3..12).all() -> n {
+        partitions[n] == partitions[n % 3];
+    });
+
+    let consumer = await broker.member(broker.plain(), broker.name("okkama.g.round"), topic);
+    let messages = await Reader(consumer: consumer).read(12, 30);
+    for 0..3 -> key {
+        let mine = messages.filter() -> message {
+            message.key_text() == "user-" + key.string();
+        };
+        let order = mine.map() -> message {
+            message.offset();
+        };
+        test.is(mine.size(), 4);
+        test.ok((1..order.size()).all() -> n {
+            order[n - 1] < order[n];
+        });
+        test.is(mine[0].text(), "event-" + key.string());
+    }
+    test.is(
+        messages[0].header("n"),
+        Maybe.some(Utf8Encoded(messages[0].text().replace("event-", "")).bytes())
+    );
+    test.is(messages[0].header("marker"), Maybe<@byte>.none);
+    test.is(messages[0].header_names(), ["n", "marker"]);
+    test.ok(messages[0].timestamp() != Maybe<int>.none);
+    await consumer.close();
+    await producer.close();
+}
+
+async test "a restarted member resumes after its last commit" {
+    let broker = Broker();
+    let topic = broker.name("okkama.t.resume");
+    let group = broker.name("okkama.g.resume");
+    let producer = await broker.plain().producer();
+    let records = (0..8).map() -> n {
+        KafkaRecord(topic: topic, payload: n.string()).placed(0);
+    };
+    await producer.send_all(records);
+    {
+        let first = await broker.member(broker.plain(), group, topic);
+        let messages = await Reader(consumer: first).read(5, 30);
+        await first.commit(messages.take(3));
+        test.is(await first.committed(topic, 0), Maybe.some(3));
+        await first.close();
+        test.ok(first.closed());
+        test.is(await first.next(), Maybe<KafkaMessage>.none);
+    }
+    let second = await broker.member(broker.plain(), group, topic);
+    let again = await Reader(consumer: second).read(1, 8);
+    test.is(again[0].text(), "3");
+    await second.close();
+}
+
+async test "a second member takes partitions and a stale commit is refused" {
+    let broker = Broker();
+    let topic = broker.name("okkama.t.group");
+    let group = broker.name("okkama.g.group");
+    let producer = await broker.plain().producer();
+    await producer.send_all((0..30).map() -> n {
+        KafkaRecord(topic: topic, payload: n.string()).keyed("k" + n.string());
+    });
+    let first = await broker.member(broker.plain(), group, topic);
+    let early = await Reader(consumer: first).read(1, 30);
+    test.is(first.assignment().size(), 3);
+    let second = await broker.member(broker.plain(), group, topic);
+    let settled = await Within(
+        origin: Rebalance(first: first, second: second).settled(),
+        limit: Duration(seconds: 40.rat()),
+        clock: SystemClock()
+    ).outcome();
+    test.ok(settled);
+    test.ok(first.rebalances() >= 3);
+    test.is(first.assignment().size() + second.assignment().size(), 3);
+    let moved = second.assignment()[0];
+    let stale = KafkaMessage(
+        sequence: 0,
+        topic: moved.topic(),
+        partition: moved.number(),
+        offset: 0,
+        key: Maybe<@byte>.none,
+        payload: Maybe<@byte>.none,
+        timestamp: Maybe<int>.none,
+        names: [],
+        present: [],
+        values: []
+    );
+    let refused = try {
+        await first.commit(stale);
+        "committed";
+    }
+    catch KafkaError.rebalanced(operation, _) {
+        if operation == KafkaOperation.commit: "rebalanced" else: "elsewhere";
+    };
+    test.is(refused, "rebalanced");
+    test.is(early.size(), 1);
+    await first.close();
+    await second.close();
+}
+
+// Polls two members until both own partitions.
+hidden object Rebalance {
+    has first, second is KafkaConsumer;
+
+    Rebalance(:first, :second);
+
+    async settled() is bool {
+        loop {
+            await first.receive(Duration(seconds: 1 / 5));
+            await second.receive(Duration(seconds: 1 / 5));
+            last true if first.assignment().size() > 0 && second.assignment().size() > 0;
+        }
+    }
+}
+
+async test "seek replays a partition" {
+    let broker = Broker();
+    let topic = broker.name("okkama.t.seek");
+    let producer = await broker.plain().producer();
+    await producer.send_all((0..4).map() -> n {
+        KafkaRecord(topic: topic, payload: n.string()).placed(0);
+    });
+    let consumer = await broker.member(broker.plain(), broker.name("okkama.g.seek"), topic);
+    await Reader(consumer: consumer).read(4, 30);
+    await consumer.seek(topic, 0, KafkaPosition.at(1));
+    test.is((await consumer.next() else panic "closed").text(), "1");
+    await consumer.seek(topic, 0, KafkaPosition.end);
+    test.is(await consumer.receive(Duration(seconds: 1 / 2)), Maybe<KafkaMessage>.none);
+    let refused = try {
+        await consumer.seek(topic, 9, KafkaPosition.beginning);
+        "moved";
+    }
+    catch KafkaError.not_assigned(_, _) {
+        "not assigned";
+    };
+    test.is(refused, "not assigned");
+}
+
+async test "SASL SCRAM over verified TLS, and the refusals" {
+    let broker = Broker();
+    let topic = broker.name("secure.t");
+    let producer = await broker.secured().producer();
+    let delivery = await producer.send(KafkaRecord(topic: topic, payload: "inside TLS"));
+    test.ok(delivery.offset() != Maybe<int>.none);
+    let consumer = await broker.member(broker.secured(), broker.name("secure.g"), topic);
+    test.is((await Reader(consumer: consumer).read(1, 30))[0].text(), "inside TLS");
+    await consumer.close();
+
+    let wrong = await broker.sasl(
+        KafkaMechanism.scram_sha_512,
+        "okkama",
+        "wrong-password",
+        "ca.pem"
+    ).producer();
+    let refused = try {
+        await wrong.send(KafkaRecord(topic: topic, payload: "x"));
+        "sent";
+    }
+    catch KafkaUndelivered.not_written(cause) {
+        match cause {
+            case KafkaError.authentication(_, detail): if detail.contains(
+                "wrong-password"
+            ): "leaked" else: "authentication";
+            case _: cause.text();
+        }
+    };
+    test.is(refused, "authentication");
+
+    let untrusted = await broker.sasl(
+        KafkaMechanism.plain,
+        "okkama",
+        broker.secret(),
+        "other-ca.pem"
+    ).producer();
+    let verified = try {
+        await untrusted.send(KafkaRecord(topic: topic, payload: "x"));
+        "sent";
+    }
+    catch KafkaUndelivered.not_written(cause) {
+        match cause {
+            case KafkaError.tls(_, _): "tls";
+            case _: cause.text();
+        }
+    };
+    test.is(verified, "tls");
+
+    let reader = await broker.sasl(
+        KafkaMechanism.scram_sha_512,
+        "reader",
+        broker.secret(),
+        "ca.pem"
+    ).producer();
+    let denied = try {
+        await reader.send(KafkaRecord(topic: topic, payload: "x"));
+        "sent";
+    }
+    catch KafkaUndelivered.not_written(cause) {
+        match cause {
+            case KafkaError.authorization(_, _): "authorization";
+            case _: cause.text();
+        }
+    };
+    test.is(denied, "authorization");
+}
+
+async test "Within ends a waiting read at once, and the scheduler keeps running" {
+    let broker = Broker();
+    let topic = broker.name("okkama.t.cancel");
+    let producer = await broker.plain().producer();
+    await producer.send(KafkaRecord(topic: topic, payload: "first").placed(0));
+    let consumer = await broker.member(broker.plain(), broker.name("okkama.g.cancel"), topic);
+    await Reader(consumer: consumer).read(1, 30);
+    let stop = Atomic(false);
+    let ticks = spawn Ticker(count: Atomic(0), stop: stop).run();
+    let clock = SystemClock();
+    let before = clock.monotonic_instant();
+    let outcome = try {
+        await Within(origin: consumer.next(), limit: Duration(seconds: 1 / 2), clock: clock)
+            .outcome();
+        "a record";
+    }
+    catch failure is TimedOut {
+        "timed out";
+    };
+    let waited = clock.monotonic_instant().minus(before);
+    test.is(outcome, "timed out");
+    test.ok(waited < Duration(seconds: 2.rat()));
+    await producer.send(KafkaRecord(topic: topic, payload: "second").placed(0));
+    test.is((await consumer.next() else panic "closed").text(), "second");
+    stop.replace(true);
+    test.ok(await ticks >= 10);
+}
+
+async test "an unreachable cluster: delivery timeout is not written, Within ends the wait" {
+    let cluster = KafkaCluster("127.0.0.1:9");
+    let producer = await cluster.producer(
+        KafkaProducerOptions(delivery_timeout: Duration(seconds: 1.rat()))
+    );
+    let outcome = try {
+        await producer.send(KafkaRecord(topic: "nowhere", payload: "x"));
+        "sent";
+    }
+    catch KafkaUndelivered.not_written(cause) {
+        match cause {
+            case KafkaError.timed_out(_, _): "not written";
+            case _: cause.text();
+        }
+    }
+    catch KafkaUndelivered.maybe_written(_) {
+        "maybe written";
+    };
+    test.is(outcome, "not written");
+    let limited = try {
+        let slow = await cluster.producer();
+        await Within(
+            origin: slow.send(KafkaRecord(topic: "nowhere", payload: "x")),
+            limit: Duration(seconds: 1 / 5),
+            clock: SystemClock()
+        ).outcome();
+        "sent";
+    }
+    catch failure is TimedOut {
+        "timed out";
+    };
+    test.is(limited, "timed out");
+}
+
+async test "a record over the limit is refused unwritten" {
+    let broker = Broker();
+    let producer = await broker.plain().producer(KafkaProducerOptions(max_request_bytes: 10000));
+    let big = (0..20000).map() -> n {
+        byte(120);
+    };
+    let outcome = try {
+        await producer.send(KafkaRecord(topic: broker.name("okkama.t.big"), payload: big));
+        "sent";
+    }
+    catch KafkaUndelivered.not_written(cause) {
+        match cause {
+            case KafkaError.too_large(_, _): "too large";
+            case _: cause.text();
+        }
+    };
+    test.is(outcome, "too large");
+}
+
+async test "acks leader delivers without idempotence" {
+    let broker = Broker();
+    let producer = await broker.plain().producer(KafkaProducerOptions(acks: KafkaAcks.leader));
+    let delivery = await producer.send(
+        KafkaRecord(topic: broker.name("okkama.t.acks"), payload: "x")
+    );
+    test.ok(delivery.offset() != Maybe<int>.none);
+}
