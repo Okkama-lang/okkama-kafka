@@ -22,6 +22,14 @@ SCRAM users and ACLs.
 | `okkama run -t --ext LIB tests/live.ok` | 9 pass, with the library built directly and with the one `blade build` built |
 | `scripts/consumer-smoke.sh` for both README examples | clean external project from `git archive HEAD`: `blade sync`, `okkama check`, `blade build` (release, `--locked`), `blade run` output equal to `tests/readme/*.out`, `blade run --no-native` refused |
 
+## Redpanda (second broker, plaintext only)
+
+`scripts/redpanda-up.sh` starts `redpandadata/redpanda:v26.3.1` (dev container, pinned by
+digest, auto-created topics with 3 partitions). With `KAFKA_TEST_BOOTSTRAP=localhost:39192
+KAFKA_TEST_SECURE=none`, the 10 plaintext core live tests pass: round trip, ordering, eager and
+cooperative groups, commit and resume, seek, too-large records, unknown topics, cancellation,
+concurrency. TLS, SASL and ACLs were tested on Apache Kafka only.
+
 ## Linux x86_64 (Docker `linux/amd64` under emulation on the same host)
 
 rustc crashes under qemu emulation (`uncaught target signal 11`), so the library was
@@ -42,7 +50,7 @@ The core's unit, live and restart tests run natively on x86_64 in hosted CI (ubu
 
 ## Not verified
 
-- Brokers other than Apache Kafka 4.4.0.
+- Brokers other than Apache Kafka 4.4.0 and (plaintext only) Redpanda 26.3.1.
 - Mutual TLS (client certificates) against a broker; the settings are passed through and
   unit-tested only.
 - Linux arm64, and macOS x86_64.

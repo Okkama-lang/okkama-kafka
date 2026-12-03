@@ -23,7 +23,7 @@ native library needs the unpublished Okkama Rust SDK, so CI cannot build or run 
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | C toolchain | `cc`, `make`, `perl` | librdkafka 2.16.0 and OpenSSL are compiled from source and linked statically (about 45 s on a 12-core Apple M-series machine). |
 | Client | rdkafka 0.40.0, librdkafka 2.16.0, OpenSSL 3 (vendored) | gzip, snappy, lz4 and zstd compression. |
-| Broker | Apache Kafka 4.4.0 (KRaft), tested | Any broker librdkafka 2.16 supports should work; only 4.4.0 is tested. |
+| Broker | Apache Kafka 4.4.0 (KRaft), tested; Redpanda 26.3.1, plaintext tests | Other brokers librdkafka 2.16 supports should work but are not tested. |
 
 ## Installation
 
@@ -274,7 +274,9 @@ failure names the last connection error.
 | `okkama run -t --ext LIB tests/live.ok` | the native library (SDK) and the broker | the same scenarios end to end from Okkama, with `Within` and a concurrent task |
 | `scripts/consumer-smoke.sh` | SDK, broker | README examples through `blade sync/build/run` in an independent project |
 
-Set `KAFKA_TEST_REQUIRED=1` to make a missing broker a failure instead of a skip.
+Set `KAFKA_TEST_REQUIRED=1` to make a missing broker a failure instead of a skip. For a second
+broker, `scripts/redpanda-up.sh` starts Redpanda on `localhost:39192`; run the core live tests
+with `KAFKA_TEST_BOOTSTRAP=localhost:39192 KAFKA_TEST_SECURE=none` (the TLS/SASL tests skip).
 
 ## What CI can and cannot check
 

@@ -10,22 +10,44 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const PLAIN: &str = "localhost:39092";
 const SASL_SSL: &str = "localhost:39093";
 const SSL: &str = "localhost:39094";
 
+/// The plaintext broker: KAFKA_TEST_BOOTSTRAP, by default scripts/kafka-up.sh's.
+fn plain() -> String {
+    std::env::var("KAFKA_TEST_BOOTSTRAP").unwrap_or_else(|_| "localhost:39092".into())
+}
+
 fn available() -> bool {
-    let up = std::net::TcpStream::connect_timeout(&"127.0.0.1:39092".parse().unwrap(), Duration::from_secs(1)).is_ok();
+    let port = plain().rsplit_once(':').map(|(_, port)| port.to_owned()).unwrap();
+    let address = format!("127.0.0.1:{port}").parse().unwrap();
+    let up = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
     if !up && std::env::var("KAFKA_TEST_REQUIRED").as_deref() == Ok("1") {
-        panic!("KAFKA_TEST_REQUIRED=1 but no broker on 127.0.0.1:39092 (run scripts/kafka-up.sh)");
+        panic!("KAFKA_TEST_REQUIRED=1 but no broker on {} (run scripts/kafka-up.sh)", plain());
     }
     up
+}
+
+/// Whether the TLS and SASL listeners of scripts/kafka-up.sh are there
+/// (KAFKA_TEST_SECURE=none for a plaintext-only broker such as Redpanda's).
+fn secure_available() -> bool {
+    std::env::var("KAFKA_TEST_SECURE").as_deref() != Ok("none")
 }
 
 macro_rules! require_broker {
     () => {
         if !available() {
-            eprintln!("skipped: no broker on 127.0.0.1:39092");
+            eprintln!("skipped: no broker on {}", plain());
+            return;
+        }
+    };
+}
+
+macro_rules! require_secure_broker {
+    () => {
+        require_broker!();
+        if !secure_available() {
+            eprintln!("skipped: KAFKA_TEST_SECURE=none");
             return;
         }
     };
@@ -103,7 +125,7 @@ fn text(bytes: &Option<Vec<u8>>) -> String {
 fn records_round_trip_with_keys_headers_and_order() {
     require_broker!();
     let topic = unique("okkama.t.round");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = producer(&client);
     let mut records = Vec::new();
     for n in 0..30 {
@@ -142,7 +164,7 @@ fn a_restarted_member_resumes_after_its_commit() {
     require_broker!();
     let topic = unique("okkama.t.resume");
     let group = unique("okkama.g.resume");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..10).map(|n| record(&topic, "same", &n.to_string())).collect();
     producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
@@ -170,7 +192,7 @@ fn a_second_member_takes_partitions_and_old_commits_are_refused() {
     require_broker!();
     let topic = unique("okkama.t.group");
     let group = unique("okkama.g.group");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = producer(&client);
     // Keys spread over all three partitions.
     let records: Vec<Record> = (0..60).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
@@ -209,7 +231,7 @@ fn a_second_member_takes_partitions_and_old_commits_are_refused() {
 fn seek_replays_and_skips() {
     require_broker!();
     let topic = unique("okkama.t.seek");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = producer(&client);
     let mut one_partition = |payload: &str| {
         let mut record = record(&topic, "k", payload);
@@ -234,7 +256,7 @@ fn seek_replays_and_skips() {
 
 #[test]
 fn sasl_scram_and_plain_over_verified_tls() {
-    require_broker!();
+    require_secure_broker!();
     let topic = unique("secure.t");
     for mechanism in [Mechanism::ScramSha512, Mechanism::ScramSha256, Mechanism::Plain] {
         let client = secure(mechanism, "okkama", &password(), "ca.pem");
@@ -255,7 +277,7 @@ fn sasl_scram_and_plain_over_verified_tls() {
 
 #[test]
 fn a_wrong_password_fails_fast_and_is_never_shown() {
-    require_broker!();
+    require_secure_broker!();
     let wrong = "wrong-password-41b7";
     let client = secure(Mechanism::ScramSha512, "okkama", wrong, "ca.pem");
     let started = Instant::now();
@@ -273,7 +295,7 @@ fn a_wrong_password_fails_fast_and_is_never_shown() {
 
 #[test]
 fn an_untrusted_certificate_is_refused() {
-    require_broker!();
+    require_secure_broker!();
     let client = secure(Mechanism::ScramSha512, "okkama", &password(), "other-ca.pem");
     let failure = producer(&client).send(&record("secure.events", "k", "v"), &within(20)).unwrap_err();
     assert_eq!(failure.kind, Kind::Tls, "{failure}");
@@ -282,7 +304,7 @@ fn an_untrusted_certificate_is_refused() {
 
 #[test]
 fn a_reader_may_not_write() {
-    require_broker!();
+    require_secure_broker!();
     let client = secure(Mechanism::ScramSha512, "reader", &password(), "ca.pem");
     let failure = producer(&client).send(&record("secure.events", "k", "v"), &within(20)).unwrap_err();
     assert_eq!(failure.kind, Kind::Authorization, "{failure}");
@@ -294,7 +316,7 @@ fn a_record_over_the_limit_is_refused_unwritten() {
     require_broker!();
     let options =
         ProducerOptions { max_request_bytes: 10_000, delivery_timeout: Duration::from_secs(10), ..Default::default() };
-    let producer = Producer::new(&Client::new(PLAIN), &options).unwrap();
+    let producer = Producer::new(&Client::new(&plain()), &options).unwrap();
     let mut big = record(&unique("okkama.t.big"), "k", "");
     big.payload = Some(vec![b'x'; 20_000]);
     let failure = producer.send(&big, &within(10)).unwrap_err();
@@ -304,7 +326,7 @@ fn a_record_over_the_limit_is_refused_unwritten() {
 #[test]
 fn an_unknown_topic_is_reported_to_the_consumer() {
     require_broker!();
-    let consumer = member(&Client::new(PLAIN), &unique("okkama.g.none"), &unique("okkama.t.missing"));
+    let consumer = member(&Client::new(&plain()), &unique("okkama.g.none"), &unique("okkama.t.missing"));
     let failure = consumer.poll(0, &within(20)).unwrap_err();
     assert_eq!(failure.kind, Kind::UnknownTopic, "{failure}");
 }
@@ -314,7 +336,7 @@ fn cancellation_releases_the_caller_at_once() {
     require_broker!();
     static STOP: AtomicBool = AtomicBool::new(false);
     let stop = || STOP.load(Ordering::SeqCst);
-    let consumer = member(&Client::new(PLAIN), &unique("okkama.g.cancel"), "okkama.live");
+    let consumer = member(&Client::new(&plain()), &unique("okkama.g.cancel"), "okkama.live");
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(300));
         STOP.store(true, Ordering::SeqCst);
@@ -337,7 +359,7 @@ fn cancellation_releases_the_caller_at_once() {
 fn a_concurrent_send_while_a_member_waits() {
     require_broker!();
     let topic = unique("okkama.t.concurrent");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = std::sync::Arc::new(producer(&client));
     producer.send(&record(&topic, "k", "first"), &within(30)).unwrap();
     let consumer = member(&client, &unique("okkama.g.concurrent"), &topic);
@@ -359,7 +381,7 @@ fn a_concurrent_send_while_a_member_waits() {
 fn acks_leader_without_idempotence_also_delivers() {
     require_broker!();
     let options = ProducerOptions { acks: Acks::Leader, idempotent: false, ..Default::default() };
-    let producer = Producer::new(&Client::new(PLAIN), &options).unwrap();
+    let producer = Producer::new(&Client::new(&plain()), &options).unwrap();
     assert!(producer.send(&record(&unique("okkama.t.acks"), "k", "v"), &within(30)).unwrap().offset.is_some());
 }
 
@@ -368,7 +390,7 @@ fn cooperative_members_share_a_topic() {
     require_broker!();
     let topic = unique("okkama.t.coop");
     let group = unique("okkama.g.coop");
-    let client = Client::new(PLAIN);
+    let client = Client::new(&plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..30).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
     producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
@@ -380,8 +402,15 @@ fn cooperative_members_share_a_topic() {
     let first = Consumer::new(&client, &options, std::slice::from_ref(&topic)).unwrap();
     let second = Consumer::new(&client, &options, std::slice::from_ref(&topic)).unwrap();
     let limit = within(40);
+    // Read everything, then keep polling until the incremental rebalance has
+    // settled: a cooperative revoke and the matching assign are separate steps.
     let (mut a, mut b, mut total) = (0, 0, 0);
-    while total < 30 {
+    let settled = |first: &Consumer, second: &Consumer| {
+        first.assignment().len() + second.assignment().len() == 3
+            && !first.assignment().is_empty()
+            && !second.assignment().is_empty()
+    };
+    while total < 30 || !settled(&first, &second) {
         if let Some(message) = first.poll(a, &Limit::within(Duration::from_millis(100))).unwrap() {
             a = message.sequence;
             total += 1;
@@ -390,7 +419,6 @@ fn cooperative_members_share_a_topic() {
             b = message.sequence;
             total += 1;
         }
-        assert!(!limit.expired(), "read {total} of 30");
+        assert!(!limit.expired(), "read {total} of 30; {:?} / {:?}", first.assignment(), second.assignment());
     }
-    assert_eq!(first.assignment().len() + second.assignment().len(), 3);
 }
