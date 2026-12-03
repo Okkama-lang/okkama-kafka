@@ -106,7 +106,7 @@ With the test broker, `KAFKA_BOOTSTRAP=localhost:39092 blade run` prints (the pa
 only on the key and the topic's partition count, 3 here):
 
 ```text
-sent to partition 2
+sent to partition 1
 received order-7: paid
 ```
 
