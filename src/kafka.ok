@@ -1,0 +1,1256 @@
+module kafka;
+
+// Apache Kafka client for Okkama, over a native extension (kafka/native)
+// that wraps librdkafka through the Rust crate rdkafka.
+//
+//     let cluster = KafkaCluster("localhost:9092");
+//     let producer = await cluster.producer();
+//     let delivery = await producer.send(KafkaRecord(topic: "orders", payload: "paid").keyed("order-7"));
+//     let consumer = await cluster.consumer(group: "billing", topics: ["orders"]);
+//     let message = await consumer.next() else panic "closed";
+//     await consumer.commit(message);
+//
+// Delivery guarantees, exactly:
+//
+// - send answers when the broker acknowledged the record as KafkaAcks asks
+//   (with acks none, when it left the client). The default, idempotent, waits
+//   for all in-sync replicas and lets librdkafka retry without duplicating or
+//   reordering a partition's records within this producer.
+// - A failed send throws KafkaUndelivered: not_written when the record is
+//   certainly not in the topic, maybe_written when it may be (a timeout after
+//   it was sent, a lost connection, a cancelled or Within-limited call). This
+//   package never sends a record twice by itself; sending a maybe_written
+//   record again can write it twice. There is no exactly-once.
+// - A cancelled or time-limited send stops waiting at once, but the record
+//   stays queued in librdkafka and may still be written until the delivery
+//   timeout; one record cannot be recalled.
+// - Consumers are at-least-once: offsets move only through commit, which
+//   stores "the next record to read" per partition and waits for the group
+//   coordinator. After a restart or a rebalance, every record after the last
+//   commit is read again. Commit before processing for at-most-once.
+// - A record whose receiving call was cancelled is handed out again by the
+//   next call on the same consumer, so a cancelled read skips nothing.
+
+import "native" as wire;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+// How many acknowledgements a send waits for.
+enum KafkaAcks = (
+    // None: the record counts as sent when it leaves the client; no offset.
+    none,
+    // The partition leader wrote it.
+    leader,
+    // All in-sync replicas wrote it.
+    all,
+    // All in-sync replicas, and librdkafka's idempotent producer: its own
+    // retries never duplicate or reorder a partition's records. The default.
+    idempotent
+);
+
+// Batch compression.
+enum KafkaCompression = (
+    // Uncompressed.
+    none,
+    // gzip (zlib).
+    gzip,
+    // Snappy.
+    snappy,
+    // LZ4.
+    lz4,
+    // Zstandard.
+    zstd
+);
+
+// Where a group without a committed offset starts reading.
+enum KafkaStart = (
+    // The oldest record still in the partition.
+    earliest,
+    // Only records written after the member joined.
+    latest
+);
+
+// How a group spreads partitions over members.
+enum KafkaAssignor = (
+    // Every rebalance revokes all partitions first (range, then round robin).
+    eager,
+    // Only partitions that change owner move (cooperative sticky).
+    cooperative
+);
+
+// Which records of transactional producers a consumer reads.
+enum KafkaIsolation = (
+    // Only records of committed transactions (and all non-transactional ones).
+    read_committed,
+    // Every record, including those of open or aborted transactions.
+    read_uncommitted
+);
+
+// SASL mechanisms; GSSAPI and OAUTHBEARER are not supported.
+enum KafkaMechanism = (
+    // PLAIN: the password itself, inside TLS.
+    plain,
+    // SCRAM-SHA-256.
+    scram_sha_256,
+    // SCRAM-SHA-512.
+    scram_sha_512
+);
+
+// The operation a KafkaError comes from.
+enum KafkaOperation = (
+    // Creating a producer or consumer.
+    connect,
+    // Sending records.
+    send,
+    // Waiting for queued records.
+    flush,
+    // Reading records.
+    receive,
+    // Committing offsets.
+    commit,
+    // Moving a position.
+    seek,
+    // Asking for committed offsets.
+    query,
+    // Closing.
+    close
+);
+
+// Why a Kafka operation failed. detail is librdkafka's or this package's
+// description; it never holds credentials, keys, payloads or header values.
+//
+// - `invalid_options`: a setting was refused; nothing was attempted.
+// - `timed_out`: no result within the time limit.
+// - `closed`: the producer or consumer was closed.
+// - `unreachable`: no broker could be reached.
+// - `tls`: the TLS handshake failed, for example an untrusted certificate.
+// - `authentication`: SASL authentication failed.
+// - `authorization`: the user may not use the topic, group or cluster.
+// - `unknown_topic`: the topic or partition does not exist.
+// - `too_large`: the record is larger than the producer or broker allows.
+// - `rebalanced`: the partition is no longer this member's.
+// - `not_assigned`: the partition is not assigned to this member.
+// - `fatal`: the client stopped for good and must be created again.
+// - `broker`: any other error; code is librdkafka's error name.
+enum KafkaError is Error = (
+    invalid_options(reason is string),
+    timed_out(operation is KafkaOperation, detail is string),
+    closed(operation is KafkaOperation),
+    unreachable(operation is KafkaOperation, detail is string),
+    tls(operation is KafkaOperation, detail is string),
+    authentication(operation is KafkaOperation, detail is string),
+    authorization(operation is KafkaOperation, detail is string),
+    unknown_topic(operation is KafkaOperation, detail is string),
+    too_large(operation is KafkaOperation, detail is string),
+    rebalanced(operation is KafkaOperation, detail is string),
+    not_assigned(operation is KafkaOperation, detail is string),
+    fatal(operation is KafkaOperation, code is string, detail is string),
+    broker(operation is KafkaOperation, code is string, detail is string)
+);
+
+// A record that was not delivered, and whether it may be in the topic anyway.
+//
+// - `not_written`: certainly not in the topic; sending it again is safe.
+// - `maybe_written`: it may be in the topic; sending it again can duplicate it.
+enum KafkaUndelivered is Error = (
+    not_written(cause is KafkaError),
+    maybe_written(cause is KafkaError)
+);
+
+// Where a consumer seeks to.
+enum KafkaPosition = (
+    // The oldest record still in the partition.
+    beginning,
+    // After the newest record: only records written from now on.
+    end,
+    // The record at offset.
+    at(offset is int)
+);
+
+// The outcome of one record of send_all.
+enum KafkaOutcome = (
+    // Acknowledged, written where delivery says.
+    delivered(delivery is KafkaDelivery),
+    // Not delivered; failure says whether it may be in the topic anyway.
+    undelivered(failure is KafkaUndelivered)
+);
+
+// TLS: the broker's certificate chain is always verified against trusted
+// roots and its name against the broker's host name; there is no mode
+// without verification.
+object KafkaTls {
+    has authority, certificate, key is string;
+
+    // The system's trusted roots.
+    KafkaTls() {
+        authority = "";
+        certificate = "";
+        key = "";
+    }
+
+    // The roots in the PEM file authority.
+    KafkaTls(authority is string) {
+        confirm authority != ""
+            else throw KafkaError.invalid_options("authority must name a PEM file");
+        self.authority = authority;
+        certificate = "";
+        key = "";
+    }
+
+    // The roots in authority ("" for the system's), authenticating with the
+    // PEM certificate chain and key (mutual TLS).
+    KafkaTls(authority is string, certificate is string, key is string) {
+        confirm certificate != "" && key != ""
+            else throw KafkaError.invalid_options("a client certificate needs its key");
+        self.authority = authority;
+        self.certificate = certificate;
+        self.key = key;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        [
+            "tls": "verify",
+            "ca_file": authority,
+            "client_certificate": certificate,
+            "client_key": key
+        ];
+    }
+}
+
+// SASL credentials; they are only ever sent inside TLS.
+object KafkaSasl {
+    has mechanism is KafkaMechanism;
+    has user is string;
+    has password is SecretBytes;
+
+    // user with password over mechanism.
+    KafkaSasl(mechanism is KafkaMechanism, user is string, password is SecretBytes) {
+        confirm user != "" else throw KafkaError.invalid_options("user must be nonempty");
+        self.mechanism = mechanism;
+        self.user = user;
+        self.password = password;
+    }
+
+    // The settings the native side takes; the password goes separately.
+    settings() is %string:string {
+        let name = match mechanism {
+            case KafkaMechanism.plain: "plain";
+            case KafkaMechanism.scram_sha_256: "scram_sha_256";
+            case KafkaMechanism.scram_sha_512: "scram_sha_512";
+        };
+        ["sasl_mechanism": name, "sasl_user": user];
+    }
+
+    // The password's bytes, for the native side only.
+    secret() is @byte {
+        password.export_bytes();
+    }
+}
+
+// Producer settings, each with a default.
+object KafkaProducerOptions {
+    has acks is KafkaAcks;
+    has linger, delivery_timeout is Duration;
+    has queue_records, max_request_bytes is int;
+    has compression is KafkaCompression;
+
+    // acks idempotent; 5 ms linger; 30 s from send to the delivery report,
+    // retries included; at most 10000 records in the local queue before send
+    // waits for room; 1000000-byte requests; no compression.
+    KafkaProducerOptions(
+        acks is KafkaAcks = KafkaAcks.idempotent,
+        linger is Duration = Duration(seconds: 1 / 200),
+        delivery_timeout is Duration = Duration(seconds: 30.rat()),
+        queue_records is int = 10000,
+        max_request_bytes is int = 1000000,
+        compression is KafkaCompression = KafkaCompression.none
+    ) {
+        confirm linger < delivery_timeout && delivery_timeout > Duration(seconds: 0.rat())
+            else throw KafkaError.invalid_options(
+                "delivery_timeout must be positive and longer than linger"
+            );
+        confirm queue_records >= 1 && queue_records <= 10000000
+            else throw KafkaError.invalid_options("queue_records must be 1..10000000");
+        confirm max_request_bytes >= 1000 && max_request_bytes <= 1000000000
+            else throw KafkaError.invalid_options("max_request_bytes must be 1000..1000000000");
+        self.acks = acks;
+        self.linger = linger;
+        self.delivery_timeout = delivery_timeout;
+        self.queue_records = queue_records;
+        self.max_request_bytes = max_request_bytes;
+        self.compression = compression;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        let level = match acks {
+            case KafkaAcks.none: "none";
+            case KafkaAcks.leader: "leader";
+            case KafkaAcks.all, KafkaAcks.idempotent: "all";
+        };
+        let codec = match compression {
+            case KafkaCompression.none: "none";
+            case KafkaCompression.gzip: "gzip";
+            case KafkaCompression.snappy: "snappy";
+            case KafkaCompression.lz4: "lz4";
+            case KafkaCompression.zstd: "zstd";
+        };
+        [
+            "acks": level,
+            "idempotent": (acks == KafkaAcks.idempotent).string(),
+            "linger_ms": KafkaMillis(linger).string(),
+            "delivery_timeout_ms": KafkaMillis(delivery_timeout).string(),
+            "queue_records": queue_records.string(),
+            "max_request_bytes": max_request_bytes.string(),
+            "compression": codec
+        ];
+    }
+}
+
+// Consumer settings, each but the group with a default.
+object KafkaConsumerOptions {
+    has group is string;
+    has start is KafkaStart;
+    has assignor is KafkaAssignor;
+    has session_timeout, max_poll_interval is Duration;
+    has isolation is KafkaIsolation;
+
+    // A member of group. Without a committed offset it starts at the
+    // earliest record. It leaves the group when it sends no heartbeat for
+    // session_timeout (45 s) or asks for no record for max_poll_interval
+    // (5 min).
+    KafkaConsumerOptions(
+        group is string,
+        start is KafkaStart = KafkaStart.earliest,
+        assignor is KafkaAssignor = KafkaAssignor.eager,
+        session_timeout is Duration = Duration(seconds: 45.rat()),
+        max_poll_interval is Duration = Duration(seconds: 300.rat()),
+        isolation is KafkaIsolation = KafkaIsolation.read_committed
+    ) {
+        confirm group != "" else throw KafkaError.invalid_options("group must be nonempty");
+        confirm session_timeout >= Duration(seconds: 1.rat())
+            && max_poll_interval >= Duration(seconds: 1.rat())
+            else throw KafkaError.invalid_options(
+                "session_timeout and max_poll_interval must be at least 1 s"
+            );
+        self.group = group;
+        self.start = start;
+        self.assignor = assignor;
+        self.session_timeout = session_timeout;
+        self.max_poll_interval = max_poll_interval;
+        self.isolation = isolation;
+    }
+
+    // The settings the native side takes.
+    settings() is %string:string {
+        [
+            "group": group,
+            "start": if start == KafkaStart.earliest: "earliest" else: "latest",
+            "assignor": if assignor == KafkaAssignor.eager: "eager" else: "cooperative",
+            "session_timeout_ms": KafkaMillis(session_timeout).string(),
+            "max_poll_interval_ms": KafkaMillis(max_poll_interval).string(),
+            "read_committed": (isolation == KafkaIsolation.read_committed).string()
+        ];
+    }
+}
+
+hidden object KafkaMillis {
+    has origin is Duration;
+
+    KafkaMillis(origin is Duration) {
+        self.origin = origin;
+    }
+
+    string() is string {
+        int(origin.nanoseconds() / 1000000).string();
+    }
+}
+
+// A Kafka cluster: where its bootstrap brokers are and how to reach them.
+object KafkaCluster {
+    has bootstrap, client_id is string;
+    has tls is @KafkaTls;
+    has sasl is @KafkaSasl;
+    has request_timeout is Duration;
+
+    // Plain TCP to bootstrap, a comma-separated host:port list.
+    KafkaCluster(bootstrap is string) {
+        confirm bootstrap != ""
+            else throw KafkaError.invalid_options("bootstrap must name a broker");
+        self.bootstrap = bootstrap;
+        client_id = "okkama-kafka";
+        tls = [];
+        sasl = [];
+        request_timeout = Duration(seconds: 30.rat());
+    }
+
+    // TLS to bootstrap.
+    KafkaCluster(bootstrap is string, tls is KafkaTls) {
+        confirm bootstrap != ""
+            else throw KafkaError.invalid_options("bootstrap must name a broker");
+        self.bootstrap = bootstrap;
+        client_id = "okkama-kafka";
+        self.tls = [tls];
+        sasl = [];
+        request_timeout = Duration(seconds: 30.rat());
+    }
+
+    // SASL inside TLS to bootstrap.
+    KafkaCluster(bootstrap is string, tls is KafkaTls, sasl is KafkaSasl) {
+        confirm bootstrap != ""
+            else throw KafkaError.invalid_options("bootstrap must name a broker");
+        self.bootstrap = bootstrap;
+        client_id = "okkama-kafka";
+        self.tls = [tls];
+        self.sasl = [sasl];
+        request_timeout = Duration(seconds: 30.rat());
+    }
+
+    // The same cluster, seen by brokers as client_id.
+    identified(client_id is string) is ^KafkaCluster {
+        confirm client_id != "" else throw KafkaError.invalid_options("client_id must be nonempty");
+        ^client_id = client_id;
+    }
+
+    // The same cluster with one broker request bounded by request_timeout
+    // (30 s by default); commit, seek and committed wait at most 5 s longer.
+    limited(request_timeout is Duration) is ^KafkaCluster {
+        confirm request_timeout >= Duration(seconds: 1 / 1000)
+            else throw KafkaError.invalid_options("request_timeout must be at least 1 ms");
+        ^request_timeout = request_timeout;
+    }
+
+    // A producer with the default options.
+    async producer() is KafkaProducer {
+        await self.producer(KafkaProducerOptions());
+    }
+
+    // A producer with options. Brokers are contacted in the background: an
+    // unreachable cluster shows when the first send times out.
+    async producer(options is KafkaProducerOptions) is KafkaProducer {
+        let state = try {
+            await wire.producer(self.settings() + options.settings(), self.secret());
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.connect).error();
+        };
+        KafkaProducer(state: state);
+    }
+
+    // A member of group, subscribed to topics, with the default options.
+    async consumer(group is string, topics is @string) is KafkaConsumer {
+        await self.consumer(KafkaConsumerOptions(group: group), topics);
+    }
+
+    // A member subscribed to topics, with options. It joins the group during
+    // its first reads.
+    async consumer(options is KafkaConsumerOptions, topics is @string) is KafkaConsumer {
+        confirm topics.size() > 0
+            else throw KafkaError.invalid_options("subscribe to at least one topic");
+        let state = try {
+            await wire.consumer(self.settings() + options.settings(), self.secret(), topics);
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.connect).error();
+        };
+        KafkaConsumer(state: state, request_timeout: request_timeout);
+    }
+
+    hidden settings() is %string:string {
+        let base = [
+            "bootstrap": bootstrap,
+            "client_id": client_id,
+            "request_timeout_ms": KafkaMillis(request_timeout).string()
+        ];
+        let secured = tls.reduce(base) -> all, item {
+            all + item.settings();
+        };
+        sasl.reduce(secured) -> all, item {
+            all + item.settings();
+        };
+    }
+
+    hidden secret() is @byte {
+        let empty is @byte = [];
+        sasl.reduce(empty) -> _, item {
+            item.secret();
+        };
+    }
+
+    test "settings never carry the password" {
+        let sasl = KafkaSasl(
+            mechanism: KafkaMechanism.scram_sha_512,
+            user: "app",
+            password: SecretBytes("s3cret")
+        );
+        let settings = sasl.settings() + KafkaTls("/etc/ca.pem").settings();
+        test.is(settings["sasl_mechanism"], "scram_sha_512");
+        test.is(settings["tls"], "verify");
+        test.ok(!settings.values().contains("s3cret"));
+        test.is(sasl.secret(), Utf8Encoded("s3cret").bytes());
+        test.throws(KafkaError) {
+            KafkaCluster("");
+        };
+    }
+}
+
+// A record to send: a topic and a payload, with an optional key, partition,
+// headers and timestamp added by successors.
+object KafkaRecord {
+    has topic is string;
+    has payload is Maybe<@byte>;
+    has key is Maybe<@byte> = Maybe<@byte>.none;
+    has partition is int = -1;
+    has stamp is int = -1;
+    has names is @string = [];
+    has present is @bool = [];
+    has values is @@byte = [];
+
+    // payload's bytes to topic.
+    KafkaRecord(topic is string, payload is @byte) {
+        confirm topic != "" else throw KafkaError.invalid_options("topic must be nonempty");
+        self.topic = topic;
+        self.payload = Maybe.some(payload);
+    }
+
+    // payload as UTF-8 to topic.
+    KafkaRecord(topic is string, payload is string) {
+        confirm topic != "" else throw KafkaError.invalid_options("topic must be nonempty");
+        self.topic = topic;
+        self.payload = Maybe.some(Utf8Encoded(payload).bytes());
+    }
+
+    // A record without a payload (a tombstone on a compacted topic); give it a key.
+    KafkaRecord(topic is string) {
+        confirm topic != "" else throw KafkaError.invalid_options("topic must be nonempty");
+        self.topic = topic;
+        payload = Maybe<@byte>.none;
+    }
+
+    // The record with key; records with one key go to one partition (the
+    // Java client's murmur2 hash) and keep their order there.
+    keyed(key is @byte) is ^KafkaRecord {
+        ^key = Maybe.some(key);
+    }
+
+    // The record with key as UTF-8.
+    keyed(key is string) is ^KafkaRecord {
+        ^key = Maybe.some(Utf8Encoded(key).bytes());
+    }
+
+    // The record bound for one partition, whatever its key.
+    placed(partition is int) is ^KafkaRecord {
+        confirm partition >= 0 && partition <= 2147483647
+            else throw KafkaError.invalid_options("a partition is 0..2147483647");
+        ^partition = partition;
+    }
+
+    // The record with one more header; names may repeat.
+    headed(name is string, value is @byte) is ^KafkaRecord {
+        ^names = names + [name];
+        ^present = present + [true];
+        ^values = values + [value];
+    }
+
+    // The record with one more header, its value UTF-8.
+    headed(name is string, value is string) is ^KafkaRecord {
+        ^names = names + [name];
+        ^present = present + [true];
+        ^values = values + [Utf8Encoded(value).bytes()];
+    }
+
+    // The record with one more header without a value.
+    flagged(name is string) is ^KafkaRecord {
+        let nothing is @byte = [];
+        ^names = names + [name];
+        ^present = present + [false];
+        ^values = values + [nothing];
+    }
+
+    // The record with a create time, in milliseconds since 1970.
+    stamped(millis is int) is ^KafkaRecord {
+        confirm millis >= 0 else throw KafkaError.invalid_options("a timestamp is never negative");
+        ^stamp = millis;
+    }
+
+    // The fields the native side takes, as one record of the batch arrays.
+    cap Wire {
+        // The topic.
+        topic is string {
+            topic;
+        }
+
+        // The partition, or -1 for the partitioner's choice.
+        partition is int {
+            partition;
+        }
+
+        // Whether it has a key.
+        keyed is bool {
+            key != Maybe<@byte>.none;
+        }
+
+        // The key, or [] without one.
+        key is @byte {
+            let nothing is @byte = [];
+            key else nothing;
+        }
+
+        // Whether it has a payload.
+        filled is bool {
+            payload != Maybe<@byte>.none;
+        }
+
+        // The payload, or [] without one.
+        payload is @byte {
+            let nothing is @byte = [];
+            payload else nothing;
+        }
+
+        // The create time in milliseconds, or -1 for now.
+        stamp is int {
+            stamp;
+        }
+
+        // Header names.
+        names is @string {
+            names;
+        }
+
+        // Whether each header has a value.
+        present is @bool {
+            present;
+        }
+
+        // Header values, [] for none.
+        values is @@byte {
+            values;
+        }
+    }
+
+    test "successors add without touching the original" {
+        let plain = KafkaRecord(topic: "orders", payload: "paid");
+        let full = plain.keyed("order-7")
+            .placed(2)
+            .headed("trace", "abc")
+            .flagged("replayed")
+            .stamped(1700000000000);
+        test.is(plain::Wire::keyed, false);
+        test.is(full::Wire::key, Utf8Encoded("order-7").bytes());
+        test.is(full::Wire::partition, 2);
+        test.is(full::Wire::names, ["trace", "replayed"]);
+        test.is(full::Wire::present, [true, false]);
+        test.is(full::Wire::stamp, 1700000000000);
+        test.ok(!KafkaRecord(topic: "compacted").keyed("gone")::Wire::filled);
+        test.throws(KafkaError) {
+            KafkaRecord(topic: "", payload: "x");
+        };
+        test.throws(KafkaError) {
+            test.is(plain.placed(-1)::Wire::partition, -1);
+        };
+    }
+}
+
+// Where an acknowledged record was written.
+object KafkaDelivery {
+    has partition is int;
+    has offset is Maybe<int>;
+
+    // At offset of partition; none when acks none asked for no acknowledgement.
+    KafkaDelivery(:partition, :offset);
+
+    // The partition.
+    partition() is int {
+        partition;
+    }
+
+    // The offset, when the broker acknowledged the record.
+    offset() is Maybe<int> {
+        offset;
+    }
+}
+
+// A producer. Each send waits for its records' delivery reports; many tasks
+// may send through one producer at once.
+object KafkaProducer {
+    has state is wire.Producer;
+
+    // Owns state.
+    KafkaProducer(state is wire.Producer) {
+        self.state = state;
+    }
+
+    destroy {
+        wire.release_producer(state);
+    }
+
+    // Sends record and waits for its delivery report; KafkaUndelivered when
+    // it fails, saying whether the record may be in the topic anyway.
+    async send(record is KafkaRecord) is KafkaDelivery {
+        let outcomes = await self.send_all([record]);
+        match outcomes[0] {
+            case KafkaOutcome.delivered(delivery): delivery;
+            case KafkaOutcome.undelivered(failure): throw failure;
+        }
+    }
+
+    // Sends records in order and waits for all their reports; records of one
+    // partition keep their order. One outcome per record, in input order.
+    // While librdkafka's local queue is full, sending waits for room.
+    async send_all(records is @KafkaRecord) is @KafkaOutcome {
+        let counts = records.map() -> record {
+            record::Wire::names.size();
+        };
+        let texts = try {
+            await wire.send(
+                state,
+                records.map() -> record {
+                    record::Wire::topic;
+                },
+                records.map() -> record {
+                    record::Wire::partition;
+                },
+                records.map() -> record {
+                    record::Wire::keyed;
+                },
+                records.map() -> record {
+                    record::Wire::key;
+                },
+                records.map() -> record {
+                    record::Wire::filled;
+                },
+                records.map() -> record {
+                    record::Wire::payload;
+                },
+                records.map() -> record {
+                    record::Wire::stamp;
+                },
+                counts,
+                records.reduce(KafkaHeaders()) -> all, record {
+                    all.joined(record);
+                }.names(),
+                records.reduce(KafkaHeaders()) -> all, record {
+                    all.joined(record);
+                }.present(),
+                records.reduce(KafkaHeaders()) -> all, record {
+                    all.joined(record);
+                }.values(),
+                0
+            );
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.send).error();
+        };
+        texts.map() -> text {
+            KafkaReport(text: text).outcome();
+        };
+    }
+
+    // Waits until every record queued by any send has its report.
+    async flush() is void {
+        try {
+            await wire.flush(state, 0);
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.flush).error();
+        }
+    }
+
+    // Stops taking records, waits up to 10 s for queued ones and purges the
+    // rest: their sends fail with closed. Calling it again does nothing.
+    async close() is void {
+        try {
+            await wire.close_producer(state, 10000);
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.close).error();
+        }
+    }
+
+    // Whether close was called.
+    closed() is bool {
+        wire.producer_closed(state);
+    }
+}
+
+// The headers of several records, joined for the native side.
+hidden object KafkaHeaders {
+    has names is @string = [];
+    has present is @bool = [];
+    has values is @@byte = [];
+
+    KafkaHeaders();
+
+    joined(record is KafkaRecord) is ^KafkaHeaders {
+        ^names = names + record::Wire::names;
+        ^present = present + record::Wire::present;
+        ^values = values + record::Wire::values;
+    }
+
+    names() is @string {
+        names;
+    }
+
+    present() is @bool {
+        present;
+    }
+
+    values() is @@byte {
+        values;
+    }
+}
+
+// One record's report from the native side.
+hidden object KafkaReport {
+    has text is string;
+
+    KafkaReport(:text);
+
+    outcome() is KafkaOutcome {
+        let parts = text.split("|");
+        if parts[0] == "ok" {
+            let offset = KafkaNumber(text: parts[2]).int();
+            let known = if offset < 0: Maybe<int>.none else: Maybe.some(offset);
+            return KafkaOutcome.delivered(
+                KafkaDelivery(partition: KafkaNumber(text: parts[1]).int(), offset: known)
+            );
+        }
+        let detail = parts.drop(4).join("|");
+        let cause = KafkaCause(
+            kind: parts[1],
+            code: parts[3],
+            detail: detail,
+            operation: KafkaOperation.send
+        ).error();
+        let failure = if parts[2] == "not_written": KafkaUndelivered.not_written(
+            cause
+        ) else: KafkaUndelivered.maybe_written(cause);
+        KafkaOutcome.undelivered(failure);
+    }
+
+    test "reports become outcomes" {
+        test.is(
+            KafkaReport(text: "ok|2|41").outcome(),
+            KafkaOutcome.delivered(KafkaDelivery(partition: 2, offset: Maybe.some(41)))
+        );
+        test.is(
+            KafkaReport(text: "ok|0|-1").outcome(),
+            KafkaOutcome.delivered(KafkaDelivery(partition: 0, offset: Maybe<int>.none))
+        );
+        test.is(
+            KafkaReport(text: "failed|timeout|maybe_written|Deadline|send: no result|really")
+                .outcome(),
+            KafkaOutcome.undelivered(
+                KafkaUndelivered.maybe_written(
+                    KafkaError.timed_out(KafkaOperation.send, "send: no result|really")
+                )
+            )
+        );
+        test.is(
+            KafkaReport(text: "failed|too_large|not_written|MessageSizeTooLarge|too big").outcome(),
+            KafkaOutcome.undelivered(
+                KafkaUndelivered.not_written(KafkaError.too_large(KafkaOperation.send, "too big"))
+            )
+        );
+    }
+}
+
+// A decimal int written by the native side.
+hidden object KafkaNumber {
+    has text is string;
+
+    KafkaNumber(:text);
+
+    int() is int {
+        let negative = text.starts_with("-");
+        let digits = if negative: text.slice(1, text.length()) else: text;
+        let value = digits.characters().reduce(0) -> total, digit {
+            total * 10 + digit.code() - '0'.code();
+        };
+        if negative: 0 - value else: value;
+    }
+
+    test "numbers parse" {
+        test.is(KafkaNumber(text: "0").int(), 0);
+        test.is(KafkaNumber(text: "-1").int(), -1);
+        test.is(KafkaNumber(text: "9223372036854775807").int(), 9223372036854775807);
+    }
+}
+
+// A received record.
+object KafkaMessage {
+    has sequence is int;
+    has topic is string;
+    has partition, offset is int;
+    has key, payload is Maybe<@byte>;
+    has timestamp is Maybe<int>;
+    has names is @string;
+    has present is @bool;
+    has values is @@byte;
+
+    // A record as the native side read it.
+    KafkaMessage(
+        sequence is int,
+        topic is string,
+        partition is int,
+        offset is int,
+        key is Maybe<@byte>,
+        payload is Maybe<@byte>,
+        timestamp is Maybe<int>,
+        names is @string,
+        present is @bool,
+        values is @@byte
+    ) {
+        self.sequence = sequence;
+        self.topic = topic;
+        self.partition = partition;
+        self.offset = offset;
+        self.key = key;
+        self.payload = payload;
+        self.timestamp = timestamp;
+        self.names = names;
+        self.present = present;
+        self.values = values;
+    }
+
+    // The topic.
+    topic() is string {
+        topic;
+    }
+
+    // The partition.
+    partition() is int {
+        partition;
+    }
+
+    // The offset in its partition.
+    offset() is int {
+        offset;
+    }
+
+    // The key, if it has one.
+    key() is Maybe<@byte> {
+        key;
+    }
+
+    // The payload, if it has one (none for a tombstone).
+    payload() is Maybe<@byte> {
+        payload;
+    }
+
+    // The key as UTF-8 text; "" without a key, InvalidUtf8 for other bytes.
+    key_text() is string {
+        let nothing is @byte = [];
+        Utf8Decoded(key else nothing).string();
+    }
+
+    // The payload as UTF-8 text; "" without a payload, InvalidUtf8 for other bytes.
+    text() is string {
+        let nothing is @byte = [];
+        Utf8Decoded(payload else nothing).string();
+    }
+
+    // The value of the first header called name; none when there is no such
+    // header or it has no value.
+    header(name is string) is Maybe<@byte> {
+        for 0..names.size() -> index {
+            if names[index] == name {
+                return if present[index]: Maybe.some(values[index]) else: Maybe<@byte>.none;
+            }
+        }
+        Maybe<@byte>.none;
+    }
+
+    // Header names in order; names may repeat.
+    header_names() is @string {
+        names;
+    }
+
+    // The record's timestamp in milliseconds since 1970, if it has one.
+    timestamp() is Maybe<int> {
+        timestamp;
+    }
+
+    // The consumer's running number of this record, for its own bookkeeping.
+    sequence() is int {
+        sequence;
+    }
+}
+
+// A partition of a topic.
+object KafkaPartition {
+    has topic is string;
+    has number is int;
+
+    // Partition number of topic.
+    KafkaPartition(:topic, :number);
+
+    // The topic.
+    topic() is string {
+        topic;
+    }
+
+    // The partition number.
+    number() is int {
+        number;
+    }
+}
+
+// A consumer group member. One task should read it at a time; commit, seek
+// and close may come from others.
+object KafkaConsumer {
+    has state is wire.Consumer;
+    has request_timeout is Duration;
+    has seen is Atomic<int>;
+
+    // Owns state.
+    KafkaConsumer(state is wire.Consumer, request_timeout is Duration) {
+        self.state = state;
+        self.request_timeout = request_timeout;
+        seen = Atomic(0);
+    }
+
+    destroy {
+        wire.release_consumer(state);
+    }
+
+    // The next record, waiting as long as it takes; none once the consumer
+    // is closed. Bound it with Within, or cancel the task: the call ends at
+    // once and the record it may have fetched comes with the next call.
+    async next() is Maybe<KafkaMessage> {
+        loop {
+            if wire.consumer_closed(state) {
+                last Maybe<KafkaMessage>.none;
+            }
+            let found = await self.fetched(500);
+            last found if found != Maybe<KafkaMessage>.none;
+        }
+    }
+
+    // The next record if one arrives within wait.
+    async receive(wait is Duration) is Maybe<KafkaMessage> {
+        let millis = int(wait.nanoseconds() / 1000000);
+        confirm millis >= 1 else throw KafkaError.invalid_options("wait must be at least 1 ms");
+        await self.fetched(millis);
+    }
+
+    hidden async fetched(millis is int) is Maybe<KafkaMessage> {
+        let polled = try {
+            await wire.poll(state, seen.value(), millis);
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.receive).error();
+        };
+        match polled {
+            case Maybe.some(message): Maybe.some(self.read(message));
+            case Maybe.none: Maybe<KafkaMessage>.none;
+        }
+    }
+
+    hidden read(message is wire.Message) is KafkaMessage {
+        defer wire.release_message(message);
+        let numbers = wire.message_numbers(message);
+        seen.replace(numbers[0]);
+        KafkaMessage(
+            sequence: numbers[0],
+            topic: wire.message_topic(message),
+            partition: numbers[1],
+            offset: numbers[2],
+            key: if numbers[4] == 1: Maybe.some(wire.message_key(message)) else: Maybe<@byte>.none,
+            payload: if numbers[5] == 1: Maybe.some(
+                wire.message_payload(message)
+            ) else: Maybe<@byte>.none,
+            timestamp: if numbers[3] < 0: Maybe<int>.none else: Maybe.some(numbers[3]),
+            names: wire.message_header_names(message),
+            present: wire.message_header_present(message),
+            values: wire.message_header_values(message)
+        );
+    }
+
+    // Commits message: its partition is read from the record after it on
+    // the next start or rebalance. rebalanced when the partition has moved
+    // to another member, which then reads the uncommitted records again.
+    async commit(message is KafkaMessage) is void {
+        await self.commit([message]);
+    }
+
+    // Commits, per partition, the highest of messages.
+    async commit(messages is @KafkaMessage) is void {
+        try {
+            await wire.commit(
+                state,
+                messages.map() -> message {
+                    message.topic();
+                },
+                messages.map() -> message {
+                    message.partition();
+                },
+                messages.map() -> message {
+                    message.offset();
+                },
+                self.limit()
+            );
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.commit).error();
+        }
+    }
+
+    // The group's committed offset of a partition (the next record it reads), if any.
+    async committed(topic is string, partition is int) is Maybe<int> {
+        try {
+            await wire.committed(state, topic, partition, self.limit());
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.query).error();
+        }
+    }
+
+    // Moves this member's position in a partition it owns; not_assigned otherwise.
+    async seek(topic is string, partition is int, position is KafkaPosition) is void {
+        let kind = match position {
+            case KafkaPosition.beginning: 0;
+            case KafkaPosition.end: 1;
+            case KafkaPosition.at(_): 2;
+        };
+        let offset = match position {
+            case KafkaPosition.at(offset): offset;
+            case KafkaPosition.beginning, KafkaPosition.end: 0;
+        };
+        try {
+            await wire.seek(state, topic, partition, kind, offset, self.limit());
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.seek).error();
+        }
+    }
+
+    // The partitions this member owns now.
+    assignment() is @KafkaPartition {
+        let topics = wire.assignment_topics(state);
+        let numbers = wire.assignment_partitions(state);
+        (0..topics.size()).map() -> index {
+            KafkaPartition(topic: topics[index], number: numbers[index]);
+        };
+    }
+
+    // How many assignment changes this member has seen.
+    rebalances() is int {
+        wire.rebalances(state);
+    }
+
+    // Leaves the group within 10 s; uncommitted records go to the
+    // partitions' next owners. Calling it again does nothing.
+    async close() is void {
+        try {
+            await wire.close_consumer(state, 10000);
+        }
+        catch failure is NativeFailure {
+            throw KafkaFailure(failure: failure, operation: KafkaOperation.close).error();
+        }
+    }
+
+    // Whether close was called.
+    closed() is bool {
+        wire.consumer_closed(state);
+    }
+
+    hidden limit() is int {
+        int(request_timeout.nanoseconds() / 1000000) + 5000;
+    }
+}
+
+// A native failure as KafkaError.
+hidden object KafkaFailure {
+    has failure is NativeFailure;
+    has operation is KafkaOperation;
+
+    KafkaFailure(:failure, :operation);
+
+    error() is KafkaError {
+        let parts = failure.message().split("|");
+        let code = parts[1] else "";
+        let detail = if parts.size() > 2: parts.drop(2).join("|") else: failure.message();
+        KafkaCause(kind: failure.code(), code: code, detail: detail, operation: operation).error();
+    }
+}
+
+// A failure kind from the native side as KafkaError.
+hidden object KafkaCause {
+    has kind, code, detail is string;
+    has operation is KafkaOperation;
+
+    KafkaCause(:kind, :code, :detail, :operation);
+
+    error() is KafkaError {
+        match kind {
+            case "invalid_options": KafkaError.invalid_options(detail);
+            case "timeout": KafkaError.timed_out(operation, detail);
+            case "closed": KafkaError.closed(operation);
+            case "unreachable": KafkaError.unreachable(operation, detail);
+            case "tls": KafkaError.tls(operation, detail);
+            case "authentication": KafkaError.authentication(operation, detail);
+            case "authorization": KafkaError.authorization(operation, detail);
+            case "unknown_topic": KafkaError.unknown_topic(operation, detail);
+            case "too_large": KafkaError.too_large(operation, detail);
+            case "rebalanced": KafkaError.rebalanced(operation, detail);
+            case "not_assigned": KafkaError.not_assigned(operation, detail);
+            case "fatal": KafkaError.fatal(operation, code, detail);
+            case _: KafkaError.broker(operation, code, detail);
+        }
+    }
+
+    test "kinds become cases" {
+        let error = KafkaCause(
+            kind: "rebalanced",
+            code: "NotAssigned",
+            detail: "moved",
+            operation: KafkaOperation.commit
+        )
+            .error();
+        test.is(error, KafkaError.rebalanced(KafkaOperation.commit, "moved"));
+        test.is(
+            KafkaCause(
+                kind: "cancelled",
+                code: "Cancelled",
+                detail: "x",
+                operation: KafkaOperation.send
+            ).error(),
+            KafkaError.broker(KafkaOperation.send, "Cancelled", "x")
+        );
+    }
+}
+
+test "producer options validate their ranges" {
+    test.throws(KafkaError) {
+        KafkaProducerOptions(queue_records: 0);
+    };
+    test.throws(KafkaError) {
+        KafkaProducerOptions(linger: Duration(seconds: 60.rat()));
+    };
+    let settings = KafkaProducerOptions(acks: KafkaAcks.leader, compression: KafkaCompression.zstd)
+        .settings();
+    test.is(settings["acks"], "leader");
+    test.is(settings["idempotent"], "false");
+    test.is(settings["compression"], "zstd");
+    test.is(KafkaProducerOptions().settings()["idempotent"], "true");
+    test.is(KafkaProducerOptions().settings()["linger_ms"], "5");
+}
+
+test "consumer options validate their ranges" {
+    test.throws(KafkaError) {
+        KafkaConsumerOptions(group: "");
+    };
+    let settings = KafkaConsumerOptions(
+        group: "billing",
+        start: KafkaStart.latest,
+        assignor: KafkaAssignor.cooperative
+    )
+        .settings();
+    test.is(settings["start"], "latest");
+    test.is(settings["assignor"], "cooperative");
+    test.is(settings["session_timeout_ms"], "45000");
+}
