@@ -34,6 +34,7 @@ module kafka;
 import "native" as wire;
 import "crypto/secret" take SecretBytes;
 import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "strings/parse" take Number;
 import "time/duration" take Duration;
 import "async/atomic" take Atomic;
 
@@ -812,10 +813,10 @@ hidden object KafkaReport {
     outcome() is KafkaOutcome {
         let parts = text.split("|");
         if parts[0] == "ok" {
-            let offset = KafkaNumber(text: parts[2]).int();
+            let offset = Number(parts[2]).int();
             let known = if offset < 0: Maybe<int>.none else: Maybe.some(offset);
             return KafkaOutcome.delivered(
-                KafkaDelivery(partition: KafkaNumber(text: parts[1]).int(), offset: known)
+                KafkaDelivery(partition: Number(parts[1]).int(), offset: known)
             );
         }
         let detail = parts.drop(4).join("|");
@@ -855,28 +856,6 @@ hidden object KafkaReport {
                 KafkaUndelivered.not_written(KafkaError.too_large(KafkaOperation.send, "too big"))
             )
         );
-    }
-}
-
-// A decimal int written by the native side.
-hidden object KafkaNumber {
-    has text is string;
-
-    KafkaNumber(:text);
-
-    int() is int {
-        let negative = text.starts_with("-");
-        let digits = if negative: text.slice(1, text.length()) else: text;
-        let value = digits.characters().reduce(0) -> total, digit {
-            total * 10 + digit.code() - '0'.code();
-        };
-        if negative: 0 - value else: value;
-    }
-
-    test "numbers parse" {
-        test.is(KafkaNumber(text: "0").int(), 0);
-        test.is(KafkaNumber(text: "-1").int(), -1);
-        test.is(KafkaNumber(text: "9223372036854775807").int(), 9223372036854775807);
     }
 }
 

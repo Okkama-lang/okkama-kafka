@@ -298,7 +298,9 @@ Those blocked steps were run locally on macOS arm64; see [Platforms](#platforms)
 | Platform | Status |
 |---|---|
 | macOS arm64 (Rust 1.97.1, Okkama 0.7.2) | everything above, including a clean external `blade sync/build/run` from a copied `pkg/kafka` |
-| Linux x86_64 | Rust core and Okkama module jobs in CI (Ubuntu 24.04); the native library is not built there until the SDK is reachable |
+| Linux x86_64 | Rust core and Okkama module jobs in hosted CI (Ubuntu 24.04). The native library, cross-built locally, passes `tests/live.ok` and both README examples with the released Linux Okkama in an emulated `linux/amd64` container; `blade build` on Linux was not run (rustc crashes under emulation) and needs the SDK in CI |
+
+Details: [docs/verification.md](docs/verification.md).
 
 ## License
 
