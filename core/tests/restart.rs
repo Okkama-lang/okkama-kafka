@@ -37,7 +37,7 @@ fn producer_and_consumer_survive_a_broker_restart() {
     let consumer_options = ConsumerOptions {
         start: Start::Earliest,
         session_timeout: Duration::from_secs(10),
-        ..ConsumerOptions::new(&group)
+        ..ConsumerOptions::new(group)
     };
     let consumer = Consumer::new(&client, &consumer_options, std::slice::from_ref(&topic)).unwrap();
     let mut seen = 0;

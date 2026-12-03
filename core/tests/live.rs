@@ -125,7 +125,7 @@ fn text(bytes: &Option<Vec<u8>>) -> String {
 fn records_round_trip_with_keys_headers_and_order() {
     require_broker!();
     let topic = unique("okkama.t.round");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = producer(&client);
     let mut records = Vec::new();
     for n in 0..30 {
@@ -164,7 +164,7 @@ fn a_restarted_member_resumes_after_its_commit() {
     require_broker!();
     let topic = unique("okkama.t.resume");
     let group = unique("okkama.g.resume");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..10).map(|n| record(&topic, "same", &n.to_string())).collect();
     producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| {
@@ -194,7 +194,7 @@ fn a_second_member_takes_partitions_and_old_commits_are_refused() {
     require_broker!();
     let topic = unique("okkama.t.group");
     let group = unique("okkama.g.group");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = producer(&client);
     // Keys spread over all three partitions.
     let records: Vec<Record> = (0..60).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
@@ -235,7 +235,7 @@ fn a_second_member_takes_partitions_and_old_commits_are_refused() {
 fn seek_replays_and_skips() {
     require_broker!();
     let topic = unique("okkama.t.seek");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = producer(&client);
     let one_partition = |payload: &str| {
         let mut record = record(&topic, "k", payload);
@@ -320,7 +320,7 @@ fn a_record_over_the_limit_is_refused_unwritten() {
     require_broker!();
     let options =
         ProducerOptions { max_request_bytes: 10_000, delivery_timeout: Duration::from_secs(10), ..Default::default() };
-    let producer = Producer::new(&Client::new(&plain()), &options).unwrap();
+    let producer = Producer::new(&Client::new(plain()), &options).unwrap();
     let mut big = record(&unique("okkama.t.big"), "k", "");
     big.payload = Some(vec![b'x'; 20_000]);
     let failure = producer.send(&big, &within(10)).unwrap_err();
@@ -330,7 +330,7 @@ fn a_record_over_the_limit_is_refused_unwritten() {
 #[test]
 fn an_unknown_topic_is_reported_to_the_consumer() {
     require_broker!();
-    let consumer = member(&Client::new(&plain()), &unique("okkama.g.none"), &unique("okkama.t.missing"));
+    let consumer = member(&Client::new(plain()), &unique("okkama.g.none"), &unique("okkama.t.missing"));
     let failure = consumer.poll(0, &within(20)).unwrap_err();
     assert_eq!(failure.kind, Kind::UnknownTopic, "{failure}");
 }
@@ -340,7 +340,7 @@ fn cancellation_releases_the_caller_at_once() {
     require_broker!();
     static STOP: AtomicBool = AtomicBool::new(false);
     let stop = || STOP.load(Ordering::SeqCst);
-    let consumer = member(&Client::new(&plain()), &unique("okkama.g.cancel"), "okkama.live");
+    let consumer = member(&Client::new(plain()), &unique("okkama.g.cancel"), "okkama.live");
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(300));
         STOP.store(true, Ordering::SeqCst);
@@ -363,7 +363,7 @@ fn cancellation_releases_the_caller_at_once() {
 fn a_concurrent_send_while_a_member_waits() {
     require_broker!();
     let topic = unique("okkama.t.concurrent");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = std::sync::Arc::new(producer(&client));
     producer.send(&record(&topic, "k", "first"), &within(30)).unwrap();
     let consumer = member(&client, &unique("okkama.g.concurrent"), &topic);
@@ -385,7 +385,7 @@ fn a_concurrent_send_while_a_member_waits() {
 fn acks_leader_without_idempotence_also_delivers() {
     require_broker!();
     let options = ProducerOptions { acks: Acks::Leader, idempotent: false, ..Default::default() };
-    let producer = Producer::new(&Client::new(&plain()), &options).unwrap();
+    let producer = Producer::new(&Client::new(plain()), &options).unwrap();
     assert!(producer.send(&record(&unique("okkama.t.acks"), "k", "v"), &within(30)).unwrap().offset.is_some());
 }
 
@@ -394,7 +394,7 @@ fn cooperative_members_share_a_topic() {
     require_broker!();
     let topic = unique("okkama.t.coop");
     let group = unique("okkama.g.coop");
-    let client = Client::new(&plain());
+    let client = Client::new(plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..30).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
     producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| {
