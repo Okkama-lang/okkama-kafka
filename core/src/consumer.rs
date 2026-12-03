@@ -179,11 +179,12 @@ impl Consumer {
         if self.closed() {
             return Err(Failure::closed("receive"));
         }
-        if let Some(message) = reader.unseen.take() {
-            if message.sequence > seen {
-                reader.unseen = Some(message.clone());
-                return Ok(Some(message));
-            }
+        // A record the caller already saw is forgotten; a newer one comes again.
+        if let Some(message) = reader.unseen.take()
+            && message.sequence > seen
+        {
+            reader.unseen = Some(message.clone());
+            return Ok(Some(message));
         }
         loop {
             if self.closed() {

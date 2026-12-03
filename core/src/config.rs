@@ -377,7 +377,7 @@ impl ConsumerOptions {
         );
         let session = millis(self.session_timeout, "session_timeout", 1000, 3_600_000)?;
         config.set("session.timeout.ms", session.to_string());
-        config.set("heartbeat.interval.ms", (session / 3).max(100).min(3000).to_string());
+        config.set("heartbeat.interval.ms", (session / 3).clamp(100, 3000).to_string());
         config.set(
             "max.poll.interval.ms",
             millis(self.max_poll_interval, "max_poll_interval", 1000, 86_400_000)?.to_string(),
