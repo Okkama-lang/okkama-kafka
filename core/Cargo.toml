@@ -1,0 +1,19 @@
+[package]
+name = "okkama-kafka-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Kafka adapter of okkama-kafka over rdkafka (librdkafka): producer, consumer, failures; no Okkama SDK dependency"
+
+[lib]
+name = "kafka_core"
+
+[dependencies]
+# librdkafka 2.16.0 built from the sources bundled in rdkafka-sys, linked statically.
+# ssl-vendored: OpenSSL built from source and linked statically (TLS, SASL SCRAM);
+# zstd: zstd compression (gzip uses the system zlib; lz4 and snappy are built in).
+rdkafka = { version = "=0.40.0", default-features = false, features = ["libz", "ssl-vendored", "zstd"] }
+
+[lints.rust]
+unsafe_code = "deny"

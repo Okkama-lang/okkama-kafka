@@ -1,0 +1,125 @@
+module kafka/native;
+
+// The native extension of okkama-kafka (ABI 1). Use the wrapper module kafka;
+// these declarations match the Rust exports in native/src/lib.rs. Failures
+// are NativeFailure with code() the kind and message() "persistence|code|text".
+
+// A producer; KafkaProducer owns and releases it.
+native object Producer;
+
+// A consumer group member; KafkaConsumer owns and releases it.
+native object Consumer;
+
+// One received record; read at once by KafkaConsumer and released.
+native object Message;
+
+// Creates a producer from cluster settings (bootstrap, client_id, request_timeout_ms, tls, ca_file,
+// client_certificate, client_key, sasl_mechanism, sasl_user), producer settings (acks, idempotent,
+// linger_ms, delivery_timeout_ms, queue_records, max_request_bytes, compression) and the UTF-8 SASL password.
+native async producer(settings is %string:string, password is @byte) is Producer;
+
+// Sends records given as parallel arrays and waits for every report; one text per record,
+// "ok|partition|offset" or "failed|kind|persistence|code|message".
+native async send(
+    producer is Producer,
+    topics is @string,
+    partitions is @int,
+    keyed is @bool,
+    keys is @@byte,
+    filled is @bool,
+    payloads is @@byte,
+    timestamps is @int,
+    header_counts is @int,
+    header_names is @string,
+    header_present is @bool,
+    header_values is @@byte,
+    timeout_ms is int
+) is @string;
+
+// Waits until every queued record has its report; 0 for no time limit.
+native async flush(producer is Producer, timeout_ms is int) is void;
+
+// Stops taking records, waits for queued ones within timeout_ms and purges the rest.
+native async close_producer(producer is Producer, timeout_ms is int) is void;
+
+// Whether close was called.
+native producer_closed(producer is Producer) is bool;
+
+// Releases the host reference; the producer is destroyed on a helper thread.
+native release_producer(producer is Producer) is void;
+
+// Creates a group member subscribed to topics; settings as for producer plus group, start,
+// assignor, session_timeout_ms, max_poll_interval_ms and read_committed.
+native async consumer(settings is %string:string, password is @byte, topics is @string) is Consumer;
+
+// The next record within wait_ms, or none; a record newer than seen that was handed out before comes again.
+native async poll(consumer is Consumer, seen is int, wait_ms is int) is Maybe<Message>;
+
+// Sequence, partition, offset, timestamp (-1 for none), has key (0 or 1), has payload (0 or 1).
+native message_numbers(message is Message) is @int;
+
+// The topic.
+native message_topic(message is Message) is string;
+
+// The key, or [] when there is none.
+native message_key(message is Message) is @byte;
+
+// The payload, or [] when there is none.
+native message_payload(message is Message) is @byte;
+
+// Header names in order.
+native message_header_names(message is Message) is @string;
+
+// Whether each header has a value.
+native message_header_present(message is Message) is @bool;
+
+// Header values in order, [] for none.
+native message_header_values(message is Message) is @@byte;
+
+// Releases the record.
+native release_message(message is Message) is void;
+
+// Commits, per partition, the offset after the highest given record.
+native async commit(
+    consumer is Consumer,
+    topics is @string,
+    partitions is @int,
+    offsets is @int,
+    timeout_ms is int
+) is void;
+
+// The group's committed offset of a partition: the next record to read.
+native async committed(
+    consumer is Consumer,
+    topic is string,
+    partition is int,
+    timeout_ms is int
+) is Maybe<int>;
+
+// Moves the position in an owned partition: kind 0 beginning, 1 end, 2 offset.
+native async seek(
+    consumer is Consumer,
+    topic is string,
+    partition is int,
+    kind is int,
+    offset is int,
+    timeout_ms is int
+) is void;
+
+// Topics of the owned partitions.
+native assignment_topics(consumer is Consumer) is @string;
+
+// Partition numbers of the owned partitions, in the same order.
+native assignment_partitions(consumer is Consumer) is @int;
+
+// How many assignment changes the member has seen.
+native rebalances(consumer is Consumer) is int;
+
+// Whether close was called.
+native consumer_closed(consumer is Consumer) is bool;
+
+// Leaves the group within timeout_ms.
+native async close_consumer(consumer is Consumer, timeout_ms is int) is void;
+
+// Releases the host reference; a member nobody holds leaves its group on a helper thread.
+native release_consumer(consumer is Consumer) is void;

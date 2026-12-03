@@ -1,0 +1,5 @@
+.test/
+target/
+/native/target/
+/core/target/
+.DS_Store
