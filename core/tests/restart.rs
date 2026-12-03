@@ -30,7 +30,9 @@ fn producer_and_consumer_survive_a_broker_restart() {
         ..Record::default()
     };
     let before: Vec<Record> = (0..20).map(record).collect();
-    producer.send_all(&before, &within(60)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
+    producer.send_all(&before, &within(60)).into_iter().for_each(|outcome| {
+        outcome.unwrap();
+    });
 
     let consumer_options = ConsumerOptions {
         start: Start::Earliest,

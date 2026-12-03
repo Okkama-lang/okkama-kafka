@@ -167,7 +167,9 @@ fn a_restarted_member_resumes_after_its_commit() {
     let client = Client::new(&plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..10).map(|n| record(&topic, "same", &n.to_string())).collect();
-    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
+    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| {
+        outcome.unwrap();
+    });
 
     let first = member(&client, &group, &topic);
     let messages = read(&first, 6, 30);
@@ -196,7 +198,9 @@ fn a_second_member_takes_partitions_and_old_commits_are_refused() {
     let producer = producer(&client);
     // Keys spread over all three partitions.
     let records: Vec<Record> = (0..60).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
-    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
+    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| {
+        outcome.unwrap();
+    });
 
     let first = member(&client, &group, &topic);
     let early = read(&first, 1, 30);
@@ -233,7 +237,7 @@ fn seek_replays_and_skips() {
     let topic = unique("okkama.t.seek");
     let client = Client::new(&plain());
     let producer = producer(&client);
-    let mut one_partition = |payload: &str| {
+    let one_partition = |payload: &str| {
         let mut record = record(&topic, "k", payload);
         record.partition = Some(0);
         producer.send(&record, &within(30)).unwrap()
@@ -393,7 +397,9 @@ fn cooperative_members_share_a_topic() {
     let client = Client::new(&plain());
     let producer = producer(&client);
     let records: Vec<Record> = (0..30).map(|n| record(&topic, &format!("k{n}"), &n.to_string())).collect();
-    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| drop(outcome.unwrap()));
+    producer.send_all(&records, &within(30)).into_iter().for_each(|outcome| {
+        outcome.unwrap();
+    });
     let options = ConsumerOptions {
         assignor: Assignor::Cooperative,
         session_timeout: Duration::from_secs(10),
