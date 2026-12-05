@@ -29,7 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.3"
+  # sha256 of okkama-0.7.3-linux-x86_64.tar.gz as published on 2026-12-04
+  OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
   RUST_VERSION: "1.97"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
   # crates.io. The native job packs the SDK crates of an Okkama commit with
@@ -50,23 +52,28 @@ env:
 
 jobs:
   okkama:
-    name: Okkama modules (released 0.7.2)
+    name: Okkama modules (released 0.7.3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install released Okkama/Blade (sha256 checked)
+      - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Format
         run: okkama fmt --check src/kafka.ok src/native.ok tests/live.ok
-      - name: Lint (warnings fail)
+      - name: Lint (warnings and errors fail by exit code; notes are shown)
         run: |
+          # okkama lint exits 1 on a warning or an error and 0 when it reports
+          # notes only (Okkama-lang/okkama#1195): the exit code decides, and
+          # everything it reports stays in the log. Every file is linted
+          # before the step fails.
+          status=0
           for file in src/kafka.ok src/native.ok tests/live.ok; do
-            out="$(okkama lint "$file" 2>&1)"
-            if [ -n "$out" ]; then echo "$out"; exit 1; fi
+            okkama lint "$file" || status=1
           done
+          exit "$status"
       - name: Check
         run: okkama check src/kafka.ok && okkama check tests/live.ok
       - name: Module tests
@@ -195,9 +202,9 @@ jobs:
         run: |
           uname -sm
           test "$(uname -m)" = x86_64
-      - name: Install released Okkama/Blade (sha256 checked)
+      - name: Install released Okkama/Blade (sha256 pinned)
         run: |
-          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION" "$OKKAMA_SHA256"
           echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
       - name: Rust toolchain
         run: |

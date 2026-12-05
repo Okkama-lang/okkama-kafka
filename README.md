@@ -291,9 +291,10 @@ with `KAFKA_TEST_BOOTSTRAP=localhost:39192 KAFKA_TEST_SECURE=none` (the TLS/SASL
 The workflow (`.github/workflows/ci.yml`) has three test jobs, plus a short one that picks where
 the Rust SDK comes from:
 
-- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.2
-  (archive checked against its `.sha256`), and the README examples compiled in an independent
-  Blade project.
+- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.3
+  (archive checked against its `.sha256` and the sha256 pinned in the workflow), and the README
+  examples compiled in an independent Blade project. Lint fails by `okkama lint`'s exit code:
+  warnings and errors fail the job, notes (style advice) are shown in the log and do not.
 - **Rust core**: rustfmt, clippy, unit tests, then the live and restart tests against Apache
   Kafka 4.4.0 started by `scripts/kafka-up.sh`.
 - **Native library, Okkama end to end, Blade smoke**: needs the Rust SDK, which is not published:
