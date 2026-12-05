@@ -50,11 +50,19 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    allow = ["kafka"]
    ```
 
-   ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
+   ```sh
+   # In the project root: crates.io replaced by a directory with the packed SDK and the
+   # crates of the package's native/Cargo.lock (keep .sdk and .cargo out of version control)
+   /PATH/TO/okkama-kafka/scripts/sdk-candidate.sh /PATH/TO/OKKAMA "$PWD/.sdk" \
+     okkama-ext-abi-0.1.0.crate=SHA256 okkama-ext-macros-0.1.0.crate=SHA256 okkama-ext-0.1.0.crate=SHA256
+   mkdir -p .cargo && cp .sdk/config.toml .cargo/config.toml
    ```
+
+   `native/Cargo.lock` records the three SDK crates as crates.io packages and `blade build` is
+   `--locked`, so a `[patch.crates-io]` (which rewrites the lock) does not build; Cargo's source
+   replacement does. `scripts/sdk-candidate.sh` packs the SDK of an Okkama checkout with Okkama's
+   own `tools/sdk/check.py` packaging, checks each `.crate` against the sha256 given (all three or
+   none) and builds the directory source with every other crate of the lock checked against it.
 
 4. `blade sync` copies the package into `pkg/kafka` and records it in `blade.lock`; it runs no
    Cargo. `blade build` builds the native library with `cargo build --release --locked` into
@@ -280,18 +288,24 @@ with `KAFKA_TEST_BOOTSTRAP=localhost:39192 KAFKA_TEST_SECURE=none` (the TLS/SASL
 
 ## What CI can and cannot check
 
-The workflow (`.github/workflows/ci.yml`) has three jobs:
+The workflow (`.github/workflows/ci.yml`) has three test jobs, plus a short one that picks where
+the Rust SDK comes from:
 
-- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.2
-  (archive checked against its `.sha256`), and the README examples compiled in an independent
-  Blade project.
+- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.3
+  (archive checked against its `.sha256` and the sha256 pinned in the workflow), and the README
+  examples compiled in an independent Blade project. Lint fails by `okkama lint`'s exit code:
+  warnings and errors fail the job, notes (style advice) are shown in the log and do not.
 - **Rust core**: rustfmt, clippy, unit tests, then the live and restart tests against Apache
   Kafka 4.4.0 started by `scripts/kafka-up.sh`.
-- **Native library, Okkama end to end, Blade smoke**: needs the Rust SDK. It is not published,
-  so this job **fails on purpose** with a `BLOCKED` message (Okkama-lang/okkama#1238) instead of
-  showing a skipped integration as green. When the SDK is reachable (repository variable
-  `OKKAMA_EXT_PATCH=git=URL,rev=REV`), it builds the library through Blade, runs both README
-  examples and `tests/live.ok`.
+- **Native library, Okkama end to end, Blade smoke**: needs the Rust SDK, which is not published:
+  the Okkama commit whose SDK crates it packs and the sha256 of all three (what Okkama's
+  `tools/sdk/check.py` prints for it) come together, as the `workflow_dispatch` inputs
+  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty today); one without the other fails the run. The job packs the SDK on the runner
+  (`scripts/sdk-candidate.sh`, every `.crate` checked), builds against it through Cargo source
+  replacement with `--locked` and an empty `CARGO_HOME`, and runs both README examples through Blade
+  and `tests/live.ok`. With neither and the SDK not on crates.io it **fails on purpose with `BLOCKED`**
+  (Okkama-lang/okkama#1238); it never shows a skipped integration as green.
 
 Those blocked steps were run locally on macOS arm64; see [Platforms](#platforms).
 
