@@ -302,11 +302,6 @@ Details: [docs/verification.md](docs/verification.md).
 
 ## License
 
-No license has been chosen yet; the repository owner decides. Dependencies: rdkafka (MIT),
-librdkafka (BSD-2-Clause), OpenSSL (Apache-2.0).
-
-## License
-
 Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
