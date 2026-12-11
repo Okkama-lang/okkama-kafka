@@ -1,5 +1,20 @@
 # Verification record
 
+## 2026-12-11: Okkama 0.7.5 and `okkama-ext` 0.1.0 from crates.io
+
+- **macOS arm64** (locally): released Okkama/Blade 0.7.5 (archive checked against its `.sha256`),
+  the SDK from crates.io (`--locked`, a fresh `CARGO_HOME`), the broker from `scripts/kafka-up.sh`:
+  format and check of the module, its module tests, `scripts/readme-examples.sh`,
+  `scripts/consumer-smoke.sh` for `quickstart` and `secure` (independent project,
+  `blade sync/build/run`, output compared, `--no-native` refused), and `tests/live.ok` through the
+  library the smoke built: all passed.
+- **Linux x86_64** (CI, native runner): the native job above now runs in hosted CI with the
+  crates.io SDK, together with the Okkama modules and Rust core jobs, all green on Okkama 0.7.5
+  ([runs](https://github.com/Okkama-lang/okkama-kafka/actions/workflows/ci.yml)).
+
+The record below (2026-12-04) is the earlier verification with Okkama 0.7.2 and an unpublished SDK
+copy.
+
 What was run where, for 0.1.0 (2026-12-04). Hosted CI covers the Okkama modules and the Rust
 core on Linux x86_64; everything that needs the native library was run locally, because the
 Rust SDK is not published (Okkama-lang/okkama#1238).
