@@ -29,9 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.3"
-  # sha256 of okkama-0.7.3-linux-x86_64.tar.gz as published on 2026-12-04
-  OKKAMA_SHA256: "e93a96fcbafbd64d27b8c395f6ef08b4f6982c7e247bde56ff6e24586627b612"
+  OKKAMA_VERSION: "0.7.5"
+  # sha256 of okkama-0.7.5-linux-x86_64.tar.gz as published on 2026-12-11
+  OKKAMA_SHA256: "d44abb29a4e203aed7ab078f70efc986df70e40f11c4f8bbcc3da88b273b5791"
   RUST_VERSION: "1.97"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
   # crates.io. The native job packs the SDK crates of an Okkama commit with
@@ -52,7 +52,7 @@ env:
 
 jobs:
   okkama:
-    name: Okkama modules (released 0.7.3)
+    name: Okkama modules (released 0.7.5)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

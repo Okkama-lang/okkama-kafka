@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Installs a released Okkama (default 0.7.3) for this machine into PREFIX,
+# Installs a released Okkama (default 0.7.5) for this machine into PREFIX,
 # after checking the archive against the release's .sha256 and, when given,
 # against a pinned SHA256 (so a re-uploaded asset fails instead of passing).
 #
 #   scripts/install-okkama.sh PREFIX [VERSION [SHA256]]
 set -euo pipefail
 PREFIX="$1"
-VERSION="${2:-0.7.3}"
+VERSION="${2:-0.7.5}"
 PINNED="${3:-}"
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) TARGET=linux-x86_64 ;;
