@@ -9,17 +9,17 @@ It has keyed producing with per-record delivery outcomes, consumer groups with e
 commits and rebalances, seeking, TLS with certificate verification and SASL PLAIN/SCRAM.
 
 Status: 0.1.0, work in progress on branch `work/kafka-package`. CI:
-[Actions](https://github.com/Okkama-lang/okkama-kafka/actions/workflows/ci.yml). Building the
-native library needs the unpublished Okkama Rust SDK, so CI cannot build or run it yet; see
+[Actions](https://github.com/Okkama-lang/okkama-kafka/actions/workflows/ci.yml). CI builds the
+native library and runs it end to end on Linux x86_64; see
 [What CI can and cannot check](#what-ci-can-and-cannot-check).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on macOS arm64; see [Platforms](#platforms). |
+| Okkama / Blade | 0.7.5 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified on macOS arm64 and Linux x86_64; see [Platforms](#platforms). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 at revision d79ec7cc4 or later (Okkama-lang/okkama#1238, #1257) | **Not published** (not on crates.io, not in a public repository). Needs `#[native(blocking)]` with `cancel: &Cancel` (#1257). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 (Okkama-lang/okkama#1238, #1257) | From crates.io; `native/Cargo.lock` pins the checksums of its three crates. |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | C toolchain | `cc`, `make`, `perl` | librdkafka 2.16.0 and OpenSSL are compiled from source and linked statically (about 45 s on a 12-core Apple M-series machine). |
 | Client | rdkafka 0.40.0, librdkafka 2.16.0, OpenSSL 3 (vendored) | gzip, snappy, lz4 and zstd compression. |
@@ -27,19 +27,17 @@ native library needs the unpublished Okkama Rust SDK, so CI cannot build or run 
 
 ## Installation
 
-The SDK is not on crates.io yet. The package's `native/Cargo.toml` asks for it as it will be
-published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published, the
-*application* tells Cargo where an SDK copy is. From a clean checkout:
-
-1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2):
+1. Install Okkama 0.7.5 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.5):
    check the `.sha256`, run `./install.sh --prefix DIR`, put `DIR/bin` on `PATH`
-   (`scripts/install-okkama.sh DIR` does all three).
-2. Get an SDK copy: the crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at a revision that has #1257. In a standalone copy, give each
-   `Cargo.toml` explicit `edition = "2024"`, `rust-version = "1.97"` and
-   `license = "GPL-3.0-only"` instead of the workspace settings.
-3. In your project, depend on this package with a pinned version, allow its native code and
-   point Cargo at the SDK:
+   (`scripts/install-okkama.sh DIR` does all three). Install Rust 1.97 or newer and the C
+   toolchain above for the native library.
+2. The package's `native/Cargo.toml` asks for the Okkama Rust SDK from crates.io
+   (`okkama-ext = "0.1.0"`) and `native/Cargo.lock` pins it, so Cargo needs no configuration.
+   To build against an unreleased SDK instead, `scripts/sdk-candidate.sh` packs the SDK of an
+   Okkama checkout with Okkama's own `tools/sdk/check.py` packaging into a Cargo directory source
+   (each `.crate` checked against the sha256 given) whose `config.toml` goes into the project's
+   `.cargo/`.
+3. In your project, depend on this package with a pinned version and allow its native code:
 
    ```toml
    # blade.toml
@@ -49,20 +47,6 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    [native]
    allow = ["kafka"]
    ```
-
-   ```sh
-   # In the project root: crates.io replaced by a directory with the packed SDK and the
-   # crates of the package's native/Cargo.lock (keep .sdk and .cargo out of version control)
-   /PATH/TO/okkama-kafka/scripts/sdk-candidate.sh /PATH/TO/OKKAMA "$PWD/.sdk" \
-     okkama-ext-abi-0.1.0.crate=SHA256 okkama-ext-macros-0.1.0.crate=SHA256 okkama-ext-0.1.0.crate=SHA256
-   mkdir -p .cargo && cp .sdk/config.toml .cargo/config.toml
-   ```
-
-   `native/Cargo.lock` records the three SDK crates as crates.io packages and `blade build` is
-   `--locked`, so a `[patch.crates-io]` (which rewrites the lock) does not build; Cargo's source
-   replacement does. `scripts/sdk-candidate.sh` packs the SDK of an Okkama checkout with Okkama's
-   own `tools/sdk/check.py` packaging, checks each `.crate` against the sha256 given (all three or
-   none) and builds the directory source with every other crate of the lock checked against it.
 
 4. `blade sync` copies the package into `pkg/kafka` and records it in `blade.lock`; it runs no
    Cargo. `blade build` builds the native library with `cargo build --release --locked` into
@@ -279,8 +263,8 @@ failure names the last connection error.
 | `cargo test --manifest-path core/Cargo.toml --lib` | Rust, C toolchain | core unit tests, also against librdkafka's in-process mock cluster |
 | `cargo test --manifest-path core/Cargo.toml --test live` | `scripts/kafka-up.sh` | round trip, keys, headers, ordering, groups and rebalances (eager and cooperative), commit and resume, seek, SASL PLAIN/SCRAM over TLS, a refused password, an untrusted CA, an ACL denial, too-large records, cancellation, concurrency |
 | `KAFKA_RESTART_CONTAINER=okkama-kafka-test cargo test --manifest-path core/Cargo.toml --test restart` | the Docker broker | broker restart while sending: no loss, no duplicates, the consumer resumes |
-| `okkama run -t --ext LIB tests/live.ok` | the native library (SDK) and the broker | the same scenarios end to end from Okkama, with `Within` and a concurrent task |
-| `scripts/consumer-smoke.sh` | SDK, broker | README examples through `blade sync/build/run` in an independent project |
+| `okkama run -t --ext LIB tests/live.ok` | the native library and the broker | the same scenarios end to end from Okkama, with `Within` and a concurrent task |
+| `OKKAMA_SDK_PUBLISHED=1 scripts/consumer-smoke.sh` | Rust, broker | README examples through `blade sync/build/run` in an independent project |
 
 Set `KAFKA_TEST_REQUIRED=1` to make a missing broker a failure instead of a skip. For a second
 broker, `scripts/redpanda-up.sh` starts Redpanda on `localhost:39192`; run the core live tests
@@ -291,30 +275,28 @@ with `KAFKA_TEST_BOOTSTRAP=localhost:39192 KAFKA_TEST_SECURE=none` (the TLS/SASL
 The workflow (`.github/workflows/ci.yml`) has three test jobs, plus a short one that picks where
 the Rust SDK comes from:
 
-- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.3
+- **Okkama modules**: format, lint, check and module tests with the released Okkama 0.7.5
   (archive checked against its `.sha256` and the sha256 pinned in the workflow), and the README
   examples compiled in an independent Blade project. Lint fails by `okkama lint`'s exit code:
   warnings and errors fail the job, notes (style advice) are shown in the log and do not.
 - **Rust core**: rustfmt, clippy, unit tests, then the live and restart tests against Apache
   Kafka 4.4.0 started by `scripts/kafka-up.sh`.
-- **Native library, Okkama end to end, Blade smoke**: needs the Rust SDK, which is not published:
-  the Okkama commit whose SDK crates it packs and the sha256 of all three (what Okkama's
-  `tools/sdk/check.py` prints for it) come together, as the `workflow_dispatch` inputs
-  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
-  (empty today); one without the other fails the run. The job packs the SDK on the runner
-  (`scripts/sdk-candidate.sh`, every `.crate` checked), builds against it through Cargo source
-  replacement with `--locked` and an empty `CARGO_HOME`, and runs both README examples through Blade
-  and `tests/live.ok`. With neither and the SDK not on crates.io it **fails on purpose with `BLOCKED`**
-  (Okkama-lang/okkama#1238); it never shows a skipped integration as green.
-
-Those blocked steps were run locally on macOS arm64; see [Platforms](#platforms).
+- **Native library, Okkama end to end, Blade smoke** (native x86_64 runner): builds the native
+  library against `okkama-ext` 0.1.0 from crates.io with `--locked` and an empty `CARGO_HOME`, runs
+  both README examples through `blade sync/build/run` in an independent project and then
+  `tests/live.ok` through the library. An unreleased SDK can be tested instead: the Okkama commit
+  whose SDK crates the job packs and the sha256 of all three (what Okkama's `tools/sdk/check.py`
+  prints) come together, as the `workflow_dispatch` inputs `sdk_candidate` and `sdk_crate_sha256`
+  or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256` (empty); one without the other fails the
+  run. With neither and no SDK on crates.io the job **fails on purpose with `BLOCKED`**; it never
+  shows a skipped integration as green.
 
 ## Platforms
 
 | Platform | Status |
 |---|---|
-| macOS arm64 (Rust 1.97.1, Okkama 0.7.2) | everything above, including a clean external `blade sync/build/run` from a copied `pkg/kafka` |
-| Linux x86_64 | Rust core and Okkama module jobs in hosted CI (Ubuntu 24.04). The native library, cross-built locally, passes `tests/live.ok` and both README examples with the released Linux Okkama in an emulated `linux/amd64` container; `blade build` on Linux was not run (rustc crashes under emulation) and needs the SDK in CI |
+| macOS arm64 (Okkama 0.7.5, SDK from crates.io) | locally: the Okkama module checks, both README examples through a clean external `blade sync/build/run` and `tests/live.ok` through the library; the Rust core was verified on 0.7.2 (docs/verification.md) and has not changed since |
+| Linux x86_64 (Okkama 0.7.5, SDK from crates.io) | everything above in hosted CI on a native Ubuntu 24.04 x86_64 runner, the Rust core's live and restart tests included |
 
 Details: [docs/verification.md](docs/verification.md).
 
