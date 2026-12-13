@@ -62,7 +62,7 @@ single node) on `localhost:39092`, with TLS and SASL on `localhost:39093`, and c
 topics used here. `scripts/kafka-down.sh --remove` removes it.
 
 <!-- example: quickstart -->
-```okkama
+```typescript
 module app;
 
 import "pkg/kafka/src/kafka" take KafkaCluster, KafkaRecord;
@@ -108,7 +108,7 @@ with `tests/readme/quickstart.out`.
 ### TLS and SASL
 
 <!-- example: secure -->
-```okkama
+```typescript
 module app;
 
 import "pkg/kafka/src/kafka" take KafkaCluster, KafkaRecord, KafkaTls, KafkaSasl, KafkaMechanism,
